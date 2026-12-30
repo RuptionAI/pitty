@@ -6,7 +6,8 @@
   <a href="https://pitty.tech">Website</a> ·
   <a href="https://pitty.tech/download/">Install</a> ·
   <a href="https://pitty.tech/guide/">Guide</a> ·
-  <a href="https://pitty.tech/mcp/">MCP setup</a> ·
+  <a href="https://pitty.tech/organize/">Organize</a> ·
+  <a href="https://pitty.tech/mcp/">MCP and editors</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="SECURITY.md">Security</a>
 </p>
@@ -15,7 +16,7 @@
 
 Pitty is an AI agent for your terminal. By default, every file change and command it wants to make appears exactly as it will run, and waits for your answer. **Y** runs that one action once. **N**, **Enter**, or **Esc** declines it. What ran, and every decision you made, stays on the record.
 
-Chat goes to the model you choose, in the cloud or on your own computer: OpenRouter by default, OpenAI, a local server such as Ollama or LM Studio (`/local`), or any compatible endpoint. Every model can search the web, and the sources are listed under the answer. When you trust the task, press **A** at a review or **Shift+Tab** to switch to Auto, and the work keeps going without stopping. Pitty can also lend the same file and command tools to an MCP client such as Claude Code or Codex. It is written in Rust, runs on macOS and Linux, and is free and open source under the MIT License.
+Chat goes to the model you choose, in the cloud or on your own computer: OpenRouter by default, OpenAI, a local server such as Ollama or LM Studio (`/local`), or any compatible endpoint. Every model can search the web, and the sources are listed under the answer. When you trust the task, press **A** at a review or **Shift+Tab** to switch to Auto, and the work keeps going without stopping. Pitty can take its tasks from [Organize by Hottub](https://organize.joinhottub.com/), run inside an editor over the Agent Client Protocol, or lend its file and command tools to an MCP client such as Claude Code or Codex. It is written in Rust, runs on macOS and Linux, and is free and open source under the MIT License.
 
 <p align="center">
   <img src="docs/media/review.png" alt="Pitty's review screen: the exact old text and its replacement for src/main.rs, waiting for Y or N." width="720">
@@ -34,7 +35,7 @@ These are quoted as Pitty prints them.
 
 `/actions` lists what ran in the conversation and its output. `/audit` checks the decision log: each approval, decline, and run appends a line that stores the SHA-256 of the line before it, so an edited or deleted line breaks the chain. The log records decisions, never file contents or command output, and it stays on your computer.
 
-Pitty has no account and no telemetry. It contacts the chat endpoint you choose; when web search is on, the search provider you choose and the pages the model reads; and other Pitty terminals only when you open a `/peer` room.
+Pitty has no account and no telemetry. It contacts the chat endpoint you choose; when web search is on, the search provider you choose and the pages the model reads; your Organize workspace once you connect it; and other Pitty terminals only when you open a `/peer` room.
 
 ## Install
 
@@ -112,6 +113,28 @@ Pitty speaks MCP over standard input and output and uses the client's model, so 
 
 See [pitty.tech/mcp](https://pitty.tech/mcp/) for Codex, Cursor, and VS Code.
 
+### Inside an editor or your own app
+
+```sh
+pitty --login    # once: save your key
+pitty --acp      # what the editor starts
+```
+
+`--acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com/), version 1, over standard input and output. The host shows the conversation and asks its user about every review, and Pitty does nothing until the answer comes. An edit arrives as the file before and after, a command word for word. The options are run once, run everything in this session, and decline; anything else counts as no. Sessions can be loaded, resumed, copied, and closed, and are saved with your terminal's conversations. `--interface`, `--model`, `--local`, and `--organize` work as in a terminal. [pitty.tech/mcp](https://pitty.tech/mcp/#editors) has settings for Zed and JetBrains IDEs.
+
+## Work from Organize
+
+[Organize by Hottub](https://organize.joinhottub.com/) is where a team, its agents, and its machines hand work to each other. Assign Pitty a task there, do it in your terminal, and accept the result there.
+
+```sh
+pitty --work          # what is assigned to Pitty; asks no model
+pitty --work 12       # start on task 12 in this folder
+```
+
+The first time, type `/organize` inside Pitty and paste the agent key that an owner or admin of the workspace gave it. `/organize` shows the same list in the terminal. Choosing a task writes it into the composer, and nothing is sent until you press Enter.
+
+From then on the model can read what the key allows in the workspace. In Ask mode, whatever it would send there, such as a progress report, a question, or a suggested change, shows word for word first and waits for **Y**. Pitty can report a task finished, with how it was checked, but has no way to mark it done: a person accepts it in Organize. What the model reads goes to the chat endpoint you chose, so use `pitty --local --organize` to keep it on your computer. `/organize off` ends the connection for the session.
+
 ## Work with files and commands
 
 Ask Pitty to inspect a file, make a change, and run the tests. Local tools can list and search files, read text, create or overwrite files, replace exact text, and run commands. The model receives each result and keeps working on the task.
@@ -185,6 +208,7 @@ Bracketed paste inserts multiline text without sending it. Selection highlights 
 | `/save`, `/history on`, `/history off` | Control local history saving |
 | `/interface [openrouter or openai or local or compatible URL]` | Show or change where chat goes |
 | `/local` | Find model servers on this computer and choose a local model |
+| `/organize [TASK or on or off or key]` | List the work assigned to Pitty in Organize, or start on one task |
 | `/models [free or search text]` | List the models of this interface; OpenRouter's catalog includes free models |
 | `/model [ID or number]` | Show or select the model |
 | `/key` | Masked API key entry |
@@ -265,7 +289,7 @@ The default model is `nvidia/nemotron-3-ultra-550b-a55b:free`, with a 4096-token
 
 ## Storage and privacy
 
-The key is read from an explicit `--key-file`, then `OPENROUTER_API_KEY`, then `$XDG_CONFIG_HOME/pitty/.env` (default `~/.config/pitty/.env`). Search keys (`BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`) are read from the environment, then the same file. Keys never enter prompts or saved conversations.
+The key is read from an explicit `--key-file`, then `OPENROUTER_API_KEY`, then `$XDG_CONFIG_HOME/pitty/.env` (default `~/.config/pitty/.env`). Search keys (`BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`) and the Organize agent key (`ORGANIZE_AGENT_KEY`) are read from the environment, then the same file. Keys never enter prompts or saved conversations.
 
 Conversations are saved as owner-readable JSON under `$XDG_DATA_HOME/pitty/chats` (default `~/.local/share/pitty/chats`). History is plain text, not encrypted, and includes attachment snapshots, completed tool traces, and the action ledger. `--no-history` neither loads nor saves chats. The decision log is `$XDG_DATA_HOME/pitty/audit.log`.
 
@@ -282,7 +306,13 @@ src/local.rs                  Finding model servers on this computer
 src/chat.rs                   Requests, the tool loop, Ask and Auto, and check-ins
 src/web.rs                    Web search providers and safe page fetching
 src/local_tools.rs            File and command tools, the review, and stale-edit checks
+src/organize.rs               The connection to Organize by Hottub, and what waits there
+src/organize_cert.rs          Its review and retry rules, annotated for the LeanRust prover
+src/acp.rs                    Pitty inside another program, over the Agent Client Protocol
 src/mcp.rs                    The MCP server over standard input and output
+src/mcp_client.rs             The MCP servers an ACP host hands to Pitty
+src/stdio.rs                  JSON-RPC framing shared by the three
+src/history.rs                Saved conversations
 src/audit.rs                  The hash-chained decision log behind /audit
 src/audit_cert.rs             Decision rules annotated for the LeanRust prover
 src/agents.rs                 Bounded parallel requests and cancellation

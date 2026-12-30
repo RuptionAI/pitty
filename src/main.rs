@@ -6,9 +6,11 @@ use std::{
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
+mod acp;
 mod agents;
 mod attachments;
 mod audit;
@@ -16,15 +18,22 @@ mod audit_cert;
 mod chat;
 mod cli_tools;
 mod engine;
+#[cfg(test)]
+mod fixture;
 mod folders;
+mod history;
 mod interface;
 mod local;
 mod local_tools;
 mod mcp;
+mod mcp_client;
+mod organize;
+mod organize_cert;
 mod paths;
 mod peer;
 mod profile;
 mod signals;
+mod stdio;
 mod transcript;
 mod tui;
 mod web;
@@ -63,7 +72,7 @@ impl ToolsSetting {
 #[derive(Parser, Debug, Clone)]
 #[command(
     version,
-    after_help = "Examples:\n  pitty                     # open terminal chat\n  pitty \"Explain Rust ownership\"\n  pitty --interface openai --model gpt-4.1-mini \"Explain Rust ownership\"\n  pitty --interface compatible --base-url http://127.0.0.1:11434/v1 --model llama3.2\n  pitty --local             # use a model server on this computer (Ollama, LM Studio, ...)\n  pitty --web --search duckduckgo \"What changed in Rust 1.98?\"\n\nKey: the variable for the interface, or $XDG_CONFIG_HOME/pitty/.env\n     (defaults to ~/.config/pitty/.env).\n     OPENROUTER_API_KEY, OPENAI_API_KEY, or PITTY_API_KEY."
+    after_help = "Examples:\n  pitty                     # open terminal chat\n  pitty \"Explain Rust ownership\"\n  pitty --interface openai --model gpt-4.1-mini \"Explain Rust ownership\"\n  pitty --interface compatible --base-url http://127.0.0.1:11434/v1 --model llama3.2\n  pitty --local             # use a model server on this computer (Ollama, LM Studio, ...)\n  pitty --web --search duckduckgo \"What changed in Rust 1.98?\"\n  pitty --work              # list the work assigned to Pitty in Organize by Hottub\n  pitty --work 12           # start on task 12 in this folder\n\nKey: the variable for the interface, or $XDG_CONFIG_HOME/pitty/.env\n     (defaults to ~/.config/pitty/.env).\n     OPENROUTER_API_KEY, OPENAI_API_KEY, or PITTY_API_KEY."
 )]
 struct Args {
     /// Chat endpoint. openrouter is the default; openai and compatible use the same review
@@ -90,6 +99,23 @@ struct Args {
     /// Serve local file and command tools over MCP stdio (requires --directory)
     #[arg(long, conflicts_with_all = ["chat", "prompt"], requires = "directory")]
     mcp: bool,
+    /// Run inside another program over the Agent Client Protocol on stdio. That
+    /// program shows the chat and asks its user about each review
+    #[arg(long, conflicts_with_all = ["chat", "prompt", "mcp", "json"])]
+    acp: bool,
+    /// Save the API key for the chosen interface on this computer, then exit
+    #[arg(long, conflicts_with_all = ["chat", "prompt", "mcp", "json"])]
+    login: bool,
+    /// Let the model work in your Organize by Hottub workspace, with the agent
+    /// key an owner or admin gives Pitty (/organize, or ORGANIZE_AGENT_KEY)
+    #[arg(long, conflicts_with = "mcp")]
+    organize: bool,
+    /// Address of Organize, when it is not https://joinhottub.com
+    #[arg(long, value_name = "URL")]
+    organize_url: Option<String>,
+    /// List the work assigned to Pitty in Organize, or start on one task here
+    #[arg(long, value_name = "TASK", conflicts_with_all = ["prompt", "mcp", "acp", "login"])]
+    work: Option<Option<u64>>,
     /// Local tools: ask before changes and commands, auto runs them, off disables them
     #[arg(long, value_enum, default_value_t = ToolsSetting::Ask)]
     tools: ToolsSetting,
@@ -169,7 +195,26 @@ impl Args {
         }
         // Report a missing search key or address before any model request.
         self.web_search()?;
+        if self.organize || self.work.is_some() {
+            self.organize_address()?;
+            if self.tools == ToolsSetting::Off && self.work != Some(None) {
+                return Err(
+                    "Organize reaches the model as tools, so it needs --tools ask or --tools auto."
+                        .into(),
+                );
+            }
+        }
         Ok(())
+    }
+    /// Where the Organize agent key is sent: --organize-url, ORGANIZE_URL, or
+    /// the hosted service.
+    pub(crate) fn organize_address(&self) -> Result<String, String> {
+        let chosen = self
+            .organize_url
+            .clone()
+            .or_else(|| env::var(organize::URL_VAR).ok())
+            .filter(|url| !url.trim().is_empty());
+        organize::normalize_url(chosen.as_deref().unwrap_or(organize::DEFAULT_URL))
     }
     /// The SearXNG address from --search-url or PITTY_SEARXNG_URL.
     fn searxng_url(&self) -> Option<String> {
@@ -397,14 +442,38 @@ pub(crate) fn secret(args: &Args, var: &str) -> Option<String> {
     file_key(file, var).ok()
 }
 
+/// Connect to Organize with the saved agent key.
+pub(crate) fn organize_connection(
+    args: &Args,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(organize::Connection, organize::Work), String> {
+    let key = secret(args, organize::KEY_VAR).ok_or(
+        "No Organize agent key yet. Start pitty and type /organize to paste one, or set ORGANIZE_AGENT_KEY. An owner or admin of a Work workspace gives an agent its key in Organize.",
+    )?;
+    organize::Connection::open(&args.organize_address()?, &key, cancel)
+}
+
+/// `--work` alone: what is assigned to Pitty. No model is asked.
+fn print_work(args: &Args) -> Result<(), String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (connection, work) = organize_connection(args, &cancel)?;
+    let text = if args.json {
+        serde_json::to_string_pretty(&work.raw).map_err(|e| e.to_string())?
+    } else {
+        organize::listing(&connection, &work)
+    };
+    match writeln!(io::stdout().lock(), "{}", text.trim_end()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("Cannot write output: {e}")),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) const NO_LOCAL_SERVER: &str = "No model server answered on this computer. Start one, for example `ollama serve` and `ollama pull llama3.2`, or the local server in LM Studio, then try again. Pitty looks for Ollama (port 11434, or OLLAMA_HOST), LM Studio (1234), llama.cpp (8080), vLLM (8000), Jan (1337), GPT4All (4891), and Docker Model Runner (12434). For another address, use --interface compatible --base-url URL.";
 
 /// `--local`: the server on this computer that serves the requested model, or
 /// the first one that serves any model.
 fn use_local(mut args: Args) -> Result<Args, String> {
-    let servers = local::detect(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        false,
-    )));
+    let servers = local::detect(&Arc::new(AtomicBool::new(false)));
     let chosen = if args.model == MODEL {
         servers.iter().find(|server| !server.models.is_empty())
     } else {
@@ -500,10 +569,19 @@ fn run(args: Args) -> Result<(), String> {
         env::set_current_dir(directory)
             .map_err(|e| format!("Cannot use folder {}: {e}", directory.display()))?;
     }
+    if args.login {
+        return tui::login(args);
+    }
     if args.mcp {
         return mcp::run(&args);
     }
-    if args.chat {
+    if args.acp {
+        return acp::run(args);
+    }
+    if args.work == Some(None) {
+        return print_work(&args);
+    }
+    if args.chat || args.work.is_some() {
         return tui::run(args);
     }
     let mut input = String::new();
@@ -532,7 +610,7 @@ fn run(args: Args) -> Result<(), String> {
         let payload = pitty_core::ChatRequest {
             messages: vec![pitty_core::Message::user(prompt)],
         };
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
         let reply = chat::request(&args, &payload, cancel)?;
         let output = cli_tools::format_reply(&reply, args.json, io::stdout().is_terminal())?;
         return writeln!(io::stdout().lock(), "{output}")
@@ -597,6 +675,40 @@ fn run(args: Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn work_takes_an_optional_task_and_organize_needs_tools() {
+        let parse = |words: &[&str]| Args::try_parse_from(words.iter().copied());
+        assert_eq!(parse(&["pitty", "--work"]).unwrap().work, Some(None));
+        assert_eq!(
+            parse(&["pitty", "--work", "12"]).unwrap().work,
+            Some(Some(12))
+        );
+        assert!(parse(&["pitty"]).unwrap().work.is_none());
+        for bad in [
+            &["pitty", "--work", "twelve"][..],
+            &["pitty", "--work", "12", "and more"],
+            &["pitty", "--acp", "Hello"],
+            &["pitty", "--acp", "--mcp", "-C", "."],
+            &["pitty", "--mcp", "--organize", "-C", "."],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let off = parse(&["pitty", "--organize", "--tools", "off"]).unwrap();
+        assert!(off.prepare().unwrap_err().contains("--tools ask"));
+        // The list asks no model, so it works without tools.
+        let list = parse(&["pitty", "--work", "--tools", "off"]).unwrap();
+        assert!(list.prepare().is_ok());
+        let elsewhere = parse(&[
+            "pitty",
+            "--organize",
+            "--organize-url",
+            "http://example.com",
+        ])
+        .unwrap();
+        assert!(elsewhere.prepare().unwrap_err().contains("https://"));
+        // A terminal sign-in is the agent's own command line plus --login.
+        assert!(parse(&["pitty", "--acp", "--login"]).unwrap().login);
+    }
     #[test]
     fn piping_preserves_input_and_adds_instruction() {
         assert_eq!(

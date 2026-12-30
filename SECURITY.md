@@ -17,7 +17,8 @@ Please include:
 
 - the output of `pitty --version`, your operating system, and your terminal
   app;
-- the mode (terminal chat, one-shot, or `--mcp`), the `--tools` setting, and
+- the mode (terminal chat, one-shot, `--mcp`, or `--acp`), the `--tools`
+  setting, and
   the chat interface;
 - the steps to reproduce it, and what an attacker gains.
 
@@ -58,6 +59,17 @@ conversation.
   addresses, including through redirects and DNS answers that change between
   the check and the connection. A fetch that reaches a non-public address, or
   a web request that runs in Ask mode without a review, is in scope.
+- **Organize.** With `/organize` on, the model reads the workspace without a
+  review and may send only what a review showed, in Ask mode. The agent key must
+  reach only the address it was set up with, over https (or http on this
+  computer), never through a redirect, and must not appear in a prompt, a saved
+  conversation, the log, or an error message. A change that is applied twice, or
+  a tool that writes without a review in Ask mode, is in scope.
+- **ACP mode (`--acp`).** The host answers reviews for its user. In Ask mode
+  nothing may change, run, or be sent before that answer, and only the two
+  options that say yes count as one. A canceled prompt, a closed session, or a
+  host that goes away counts as no and stops running commands. Every call to an
+  MCP server the host supplies waits for a review.
 - **Auto-approval.** Pressing A, Shift+Tab, and `/tools` change one shared
   setting. Turning Auto off must take effect at the next action of every
   running request, and a long task in Ask must stop when you decline its
@@ -88,6 +100,13 @@ These are documented limits:
   next, including which queries and addresses it sends, so use Auto only for
   tasks and sources you trust. In MCP mode, `--tools auto` leaves approval to
   the MCP client.
+- **The host program is trusted in ACP mode.** It chooses the folders and the
+  MCP servers, sees the conversation, and could answer a review without asking
+  anyone. MCP servers it supplies run with your permissions, outside Pitty's
+  control.
+- **What the model reads in Organize goes to your chat endpoint.** Organize
+  marks people's words as quoted information, which lowers the risk that text in
+  a task steers the model. The review is the control.
 - **Web search providers see your queries.** DuckDuckGo, SearXNG, Brave,
   Tavily, and OpenRouter's hosted search receive the queries sent to them, and
   the sites `web_fetch` reads see a request from your computer. With

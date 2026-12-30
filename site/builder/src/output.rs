@@ -185,6 +185,7 @@ pub fn validate(tree: &Tree) -> Result<()> {
                 continue;
             }
             let (target, fragment) = link.split_once('#').unwrap_or((link, ""));
+            let target = target.split_once('?').map_or(target, |(path, _)| path);
             let file = if target.is_empty() {
                 (*path).to_owned()
             } else {
@@ -332,6 +333,9 @@ mod tests {
             ("guide/index.html", r#"<h2 id="tools">Tools</h2>"#),
         ]);
         assert!(validate(&anchor).unwrap_err().contains("anchor"));
+        let icon = |file| tree(&[("index.html", r#"<link href="/a.ico?v=1">"#), (file, "")]);
+        assert!(validate(&icon("a.ico")).is_ok());
+        assert!(validate(&icon("b.ico")).is_err());
     }
     #[test]
     fn ids_are_unique_and_copy_buttons_have_targets() {

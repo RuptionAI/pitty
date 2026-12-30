@@ -6,6 +6,7 @@ pub enum Nav {
     Product,
     Download,
     Guide,
+    Organize,
     Mcp,
 }
 
@@ -54,8 +55,9 @@ fn header(page: &Page) -> String {
         .map(|url| format!(r#"<a href="{url}">GitHub</a>"#))
         .unwrap_or_default();
     format!(
-        r#"<header class="site-header wrap"><a class="home" href="/" aria-label="Pitty home"{home}>{WORDMARK}</a><nav aria-label="Main">{}{}{source}{}</nav></header>"#,
+        r#"<header class="site-header wrap"><a class="home" href="/" aria-label="Pitty home"{home}>{WORDMARK}</a><nav aria-label="Main">{}{}{}{source}{}</nav></header>"#,
         nav_link(page, Nav::Guide, "/guide/", "Guide", ""),
+        nav_link(page, Nav::Organize, "/organize/", "Organize", ""),
         nav_link(page, Nav::Mcp, "/mcp/", "MCP", ""),
         nav_link(
             page,
@@ -76,7 +78,7 @@ fn footer(site: &Site) -> String {
         })
         .unwrap_or_default();
     format!(
-        r#"<footer class="site-footer"><div class="wrap footer-grid"><div class="footer-about"><a class="home" href="/" aria-label="Pitty home">{WORDMARK}</a><p>An AI agent for your terminal that asks before it changes anything.</p></div><nav aria-label="Footer"><a href="/download/">Download</a><a href="/guide/">Guide</a><a href="/mcp/">MCP setup</a>{source}</nav><a class="company" href="{OPERATOR_URL}"><img src="{mark}" alt="" width="32" height="32"><span>Made by {OPERATOR}</span></a><p class="fineprint">Pitty {RELEASE} for macOS and Linux, under the MIT License. Pitty is independent of OpenRouter, OpenAI, and model providers. <a href="{notices}">Open-source notices</a></p></div></footer>"#,
+        r#"<footer class="site-footer"><div class="wrap footer-grid"><div class="footer-about"><a class="home" href="/" aria-label="Pitty home">{WORDMARK}</a><p>An AI agent for your terminal that asks before it changes anything.</p></div><nav aria-label="Footer"><a href="/download/">Download</a><a href="/guide/">Guide</a><a href="/organize/">Organize</a><a href="/mcp/">MCP and editors</a>{source}</nav><a class="company" href="{OPERATOR_URL}"><img src="{mark}" alt="" width="32" height="32"><span>Made by {OPERATOR}</span></a><p class="fineprint">Pitty {RELEASE} for macOS and Linux, under the MIT License. Pitty is independent of OpenRouter, OpenAI, and model providers. <a href="{notices}">Open-source notices</a></p></div></footer>"#,
         mark = site.ruption_mark,
         notices = site.notices,
     )
@@ -129,6 +131,7 @@ pub fn document(site: &Site, page: &Page) -> String {
 <meta name="theme-color" content="#eef1f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f141b" media="(prefers-color-scheme: dark)">{fonts}
 <link rel="stylesheet" href="{css}">
+<link rel="icon" href="{favicon_ico}" sizes="32x32">
 <link rel="icon" href="{favicon}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="{touch}">
 <meta property="og:type" content="website">
@@ -153,6 +156,7 @@ pub fn document(site: &Site, page: &Page) -> String {
         title = esc(page.title),
         description = esc(page.description),
         favicon = site.favicon,
+        favicon_ico = site.favicon_ico,
         touch = site.touch_icon,
         css = site.css,
         social = site.social_image,
@@ -176,6 +180,7 @@ pub mod tests {
         Site {
             css: show("styles.css"),
             favicon: show("favicon.svg"),
+            favicon_ico: show("favicon.ico"),
             touch_icon: show("touch-icon.png"),
             social_image: show("social.png"),
             browser_js: show("browser.js"),

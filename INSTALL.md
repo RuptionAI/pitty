@@ -79,6 +79,12 @@ pitty --mcp --directory /path/to/project --tools auto
 
 This mode uses the MCP client's model and approval controls and needs no OpenRouter key. The default `--tools ask` mode exposes read-only MCP tools; `--tools auto` enables file changes and command execution. Use an absolute executable path in the client configuration if its PATH does not include Pitty.
 
+To put Pitty itself inside an editor that speaks the Agent Client Protocol, save your key once with `pitty --login`, then have the editor start `pitty --acp`. The editor shows the chat and every review. https://pitty.tech/mcp/#editors has the settings for Zed and JetBrains IDEs.
+
+## Work from Organize by Hottub
+
+Type `/organize` and paste the agent key that an owner or admin of your workspace gave Pitty. `pitty --work` lists what is assigned to it, and `pitty --work 12` starts on task 12 in the current folder. In Ask mode, whatever Pitty would send to the workspace waits for your answer.
+
 ## Remove the command
 
 Remove only the executable you installed:

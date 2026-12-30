@@ -262,14 +262,16 @@ img { max-width: 100%; height: auto; }
 .requests label:hover { box-shadow: 0 0 0 2px var(--ink); }
 .demo:has(#request-edit:checked) label[for="request-edit"],
 .demo:has(#request-command:checked) label[for="request-command"],
-.demo:has(#request-env:checked) label[for="request-env"] {
+.demo:has(#request-env:checked) label[for="request-env"],
+.demo:has(#request-organize:checked) label[for="request-organize"] {
   background: var(--ink);
   color: var(--page);
   box-shadow: 0 0 0 1px var(--ink);
 }
 .demo:has(#request-edit:focus-visible) label[for="request-edit"],
 .demo:has(#request-command:focus-visible) label[for="request-command"],
-.demo:has(#request-env:focus-visible) label[for="request-env"] {
+.demo:has(#request-env:focus-visible) label[for="request-env"],
+.demo:has(#request-organize:focus-visible) label[for="request-organize"] {
   outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
@@ -309,6 +311,9 @@ img { max-width: 100%; height: auto; }
   .demo:has(#request-env:checked):has(#answer-wait:checked) .state[data-request="env"][data-answer="wait"],
   .demo:has(#request-env:checked):has(#answer-yes:checked) .state[data-request="env"][data-answer="yes"],
   .demo:has(#request-env:checked):has(#answer-no:checked) .state[data-request="env"][data-answer="no"],
+  .demo:has(#request-organize:checked):has(#answer-wait:checked) .state[data-request="organize"][data-answer="wait"],
+  .demo:has(#request-organize:checked):has(#answer-yes:checked) .state[data-request="organize"][data-answer="yes"],
+  .demo:has(#request-organize:checked):has(#answer-no:checked) .state[data-request="organize"][data-answer="no"],
   .demo:has(#answer-wait:checked) .terminal .status[data-answer="wait"],
   .demo:has(#answer-yes:checked) .terminal .status[data-answer="yes"],
   .demo:has(#answer-no:checked) .terminal .status[data-answer="no"] { display: block; }
@@ -732,7 +737,8 @@ img { max-width: 100%; height: auto; }
   .demo:has(#answer-yes:checked) .cap-yes kbd, .demo:has(#answer-no:checked) .cap-no kbd { outline: 3px solid Highlight; }
   .demo:has(#request-edit:checked) label[for="request-edit"],
   .demo:has(#request-command:checked) label[for="request-command"],
-  .demo:has(#request-env:checked) label[for="request-env"] { outline: 3px solid Highlight; }
+  .demo:has(#request-env:checked) label[for="request-env"],
+  .demo:has(#request-organize:checked) label[for="request-organize"] { outline: 3px solid Highlight; }
 }
 @media print {
   .stage, .site-header nav, .requests, .answer, .demo-keys, .copy-button { display: none; }

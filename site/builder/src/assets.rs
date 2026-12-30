@@ -11,6 +11,8 @@ use std::{
 pub struct Site {
     pub css: String,
     pub favicon: String,
+    /// For browsers and tools that ask for /favicon.ico, whatever a page says.
+    pub favicon_ico: String,
     pub touch_icon: String,
     pub social_image: String,
     pub browser_js: String,
@@ -282,7 +284,11 @@ pub fn collect(root: &Path, browser: BrowserBundle, tree: &mut Tree) -> Result<S
         fonts.push((*name, add(tree, name, "woff2", bytes)?));
     }
     let css = link_fonts(&read_text(&statics.join("styles.css"))?, &fonts)?;
+    let icon = read(&statics.join("favicon.ico"))?;
+    let favicon_ico = format!("/favicon.ico?v={}", fingerprint(&icon));
+    tree.insert("favicon.ico", icon)?;
     Ok(Site {
+        favicon_ico,
         css: add(tree, "styles", "css", css.into_bytes())?,
         favicon: add(tree, "favicon", "svg", read(&statics.join("favicon.svg"))?)?,
         touch_icon: add(

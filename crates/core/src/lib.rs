@@ -58,6 +58,12 @@ impl ChatRequest {
 pub struct ChatReply {
     pub message: Message,
     pub truncated: bool,
+    /// The request used all of its model turns, so its work is not finished.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub turn_limit: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !value
 }
 /// name, arguments, description; used by both the native UI and Wasm parser.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
@@ -136,6 +142,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "local",
         "",
         "Find model servers on this computer and choose a local model",
+    ),
+    (
+        "organize",
+        "[TASK|on|off|key]",
+        "Work assigned to Pitty in Organize by Hottub",
     ),
     (
         "web",

@@ -1,14 +1,9 @@
 //! Local actions, review, and the visible execution ledger.
 use super::*;
 use crate::chat::ToolEvent;
+use crate::history::{ActionRecord, assistant};
 use std::collections::VecDeque;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct ActionRecord {
-    pub source: String,
-    pub summary: String,
-    pub output: String,
-}
 pub(super) struct ToolStream {
     pub source: String,
     pub chat_id: String,
@@ -56,12 +51,6 @@ fn review_text(text: &str) -> String {
         }
     }
     output
-}
-
-pub(super) fn assistant(content: String) -> Message {
-    let mut message = Message::user(content);
-    message.role = "assistant".into();
-    message
 }
 
 /// Whether a message is the output of a command the user ran with /run or /exec
@@ -244,14 +233,17 @@ impl App {
                     None => output,
                 };
                 let _ = events.send(ToolEvent::Completed {
+                    id: 1,
                     summary,
                     output: output.clone(),
+                    failed: result.is_err(),
                 });
                 // A direct command's outcome is itself the answer, including
                 // failures and cancellation; do not duplicate its audit below it.
                 Ok(ChatReply {
                     message: assistant(output),
                     truncated: false,
+                    turn_limit: false,
                 })
             })();
             let _ = sender.send(result);
@@ -283,11 +275,21 @@ impl App {
                         self.status = format!("{source} · {} · Ctrl+C stops", clean(&summary));
                     }
                 }
+                // Shown in the status until the next step, as progress is.
+                ToolEvent::Said(text) => {
+                    if !cancel.load(Ordering::SeqCst) {
+                        let text = clean(&text);
+                        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        self.status = format!("{source} · {line}");
+                    }
+                }
+                ToolEvent::Started(_) | ToolEvent::Running(_) => {}
                 ToolEvent::Approval {
                     summary,
                     detail,
                     review,
                     response,
+                    ..
                 } => {
                     if cancel.load(Ordering::SeqCst) {
                         let _ = response.send(false);
@@ -311,25 +313,18 @@ impl App {
                         self.status = review_status(approval).into();
                     }
                 }
-                ToolEvent::Completed { summary, output } => {
+                ToolEvent::Completed {
+                    summary, output, ..
+                } => {
                     if let Some(index) = self.chats.iter().position(|c| c.id == chat_id) {
-                        let record = ActionRecord {
-                            source,
-                            summary: clean(&summary).chars().take(4096).collect(),
-                            output: clean(&output).chars().take(16_384).collect(),
-                        };
+                        let record = ActionRecord::new(source, &clean(&summary), &clean(&output));
                         if self.pending.is_some()
                             && index == self.active
                             && matches!(record.source.as_str(), "Pitty" | "Command")
                         {
                             self.pending_actions.push(record.clone());
                         }
-                        let log = &mut self.chats[index].actions;
-                        // Keep the latest records, including newly completed effects.
-                        if log.len() >= 256 {
-                            log.remove(0);
-                        }
-                        log.push(record);
+                        self.chats[index].record(record);
                         self.save_conversation(index);
                     }
                 }
@@ -530,6 +525,7 @@ mod tests {
         let (response, result) = mpsc::channel();
         events
             .send(ToolEvent::Approval {
+                call: None,
                 summary: "Edit hello.rs".into(),
                 detail: "Replace one line".into(),
                 review: chat::Review::Action,
@@ -563,6 +559,7 @@ mod tests {
             let (response, result) = mpsc::channel();
             events
                 .send(ToolEvent::Approval {
+                    call: None,
                     summary: summary.into(),
                     detail: "Fixture".into(),
                     review,
@@ -624,6 +621,7 @@ mod tests {
         let (response, result) = mpsc::channel();
         events
             .send(ToolEvent::Approval {
+                call: None,
                 summary: "Write fixture.rs".into(),
                 detail: "A complete operation to review".into(),
                 review: chat::Review::Action,
@@ -664,6 +662,7 @@ mod tests {
             let (response, result) = mpsc::channel();
             events
                 .send(ToolEvent::Approval {
+                    call: None,
                     summary: "Run command".into(),
                     detail: "pwd".into(),
                     review: chat::Review::Action,

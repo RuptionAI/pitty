@@ -139,6 +139,29 @@ fn requests() -> Vec<Request> {
             yes_say: "Y approved one read. The contents of .env went to the model.",
             no_say: "N declined the read. The model never saw .env.",
         },
+        Request {
+            id: "organize",
+            prompt: "Report task 12.",
+            review: review(
+                "Organize: Report it finished · task 12 “Fix the greeting”",
+                &[
+                    plain("Send to Organize (joinhottub.com) as Pitty:"),
+                    blank(),
+                    plain("Report it finished"),
+                    blank(),
+                    plain("task: 12 “Fix the greeting”"),
+                    plain("summary: Added the period in src/main.rs. cargo test passes, 3 of 3."),
+                    blank(),
+                    plain(
+                        "People in that workspace can read it. Work is finished there only when a person accepts it.",
+                    ),
+                ],
+            ),
+            review_say: "A message to your team’s workspace waits the same way, word for word.",
+            reply: "Reported. Task 12 waits for a person’s review in Organize.",
+            yes_say: "Y sent the report once. A person still has to accept it in Organize.",
+            no_say: "N declined it. Nothing was sent.",
+        },
     ]
 }
 
@@ -218,7 +241,7 @@ fn demo() -> String {
 <figure class="terminal" aria-labelledby="terminal-caption">
 <div class="term-head"><span class="t">{WORDMARK}<span class="model"> / nemotron-3-ultra-550b-a55b:free</span></span><span class="t muted">Folder  ~/hello · 0 connected (/pwd)</span></div>
 <div class="screens">{screens}</div>
-<div class="term-foot"><span class="t composer">› Message, or / for commands…</span>{statuses}<span class="t footline"><span class="muted">4096 tok · web off · tools ask</span><span class="accent">/ commands · Enter send · Ctrl+C stop</span></span></div>
+<div class="term-foot"><span class="t composer">› Message, or / for commands…</span>{statuses}<span class="t footline"><span class="muted">4096 tok · web off · organize ON · tools ask</span><span class="accent">/ commands · Enter send · Ctrl+C stop</span></span></div>
 <figcaption id="terminal-caption" class="visually-hidden">Pitty in a terminal, reviewing the request you chose.</figcaption>
 </figure>
 <div class="answer" role="radiogroup" aria-label="Answer the review">
@@ -335,6 +358,33 @@ pub fn page() -> Page {
             "Or lend the same file and command tools to an MCP client, such as Claude Code or Codex, which brings its own model.",
         ),
     ]);
+    let organize = format!(
+        "{}{}",
+        commands(&[
+            (
+                "pitty --work 12",
+                "Starts on task 12 from Organize, in the folder you are in. <code>pitty --work</code> alone lists what is assigned to Pitty, and asks no model to do it. Inside Pitty, type <code>/organize</code>.",
+            ),
+            (
+                "pitty --local --organize",
+                "The same with a model on your own computer, so neither your files nor your team’s work goes to a model provider.",
+            ),
+            (
+                "pitty --acp",
+                "Lets another program hold Pitty over the open Agent Client Protocol: your editor, or an app of your own. The conversation moves there, and so do the Y and the N.",
+            ),
+        ]),
+        said(&[
+            (
+                "Send to Organize (joinhottub.com) as Pitty:",
+                "Reading the work is free. Every report, question, and suggestion is shown word for word first, and waits like an edit does.",
+            ),
+            (
+                "Work is finished there only when a person accepts it.",
+                "Pitty can report a task finished, with how it was checked. It has no way to mark one done, so someone on your team decides.",
+            ),
+        ]),
+    );
     let record = said(&[
         (
             "/actions",
@@ -364,6 +414,11 @@ pub fn page() -> Page {
 <div class="section-head"><h2 id="models-title">Any model, cloud or local. The same review.</h2><p>Chat goes wherever you point it, including a model on your own machine. The review in front of each action stays.</p></div>
 {models}
 <p class="section-link"><a class="text-link" href="/mcp/">Connect an MCP client</a></p>
+</section>
+<section class="section wrap" aria-labelledby="organize-title">
+<div class="section-head"><h2 id="organize-title">Assigned in Organize. Approved by you.</h2><p>Give Pitty a task in <a href="https://organize.joinhottub.com/">Organize by Hottub</a>, approve each step in your terminal, and accept the result where your team works.</p></div>
+{organize}
+<p class="section-link"><a class="text-link" href="/organize/">Connect your workspace</a></p>
 </section>
 <section class="section wrap" aria-labelledby="record-title">
 <div class="section-head"><h2 id="record-title">Every answer is on the record.</h2><p>What ran stays with the conversation, and every decision goes into a log you can check.</p></div>
@@ -429,6 +484,9 @@ mod tests {
             "Only a small set of nonsecret environment variables is inherited.",
             "File changed after approval; prepare the edit again.",
             "Chain intact",
+            "Review · Pitty · Organize: Report it finished · task 12 “Fix the greeting”",
+            "Send to Organize (joinhottub.com) as Pitty:",
+            "People in that workspace can read it. Work is finished there only when a person accepts it.",
         ] {
             assert!(main.contains(&esc(line)), "missing {line}");
         }
@@ -437,7 +495,7 @@ mod tests {
     #[test]
     fn every_request_has_a_screen_for_each_answer() {
         let main = page().main;
-        for request in ["edit", "command", "env"] {
+        for request in ["edit", "command", "env", "organize"] {
             assert!(main.contains(&format!(r#"id="request-{request}""#)));
             for answer in ["wait", "yes", "no"] {
                 for kind in ["screen", "caption"] {
@@ -465,6 +523,21 @@ mod tests {
             assert!(!page.main.to_lowercase().contains("open source"));
             assert!(!page.head.contains("sameAs"));
             assert!(!page.description.contains("open source"));
+        }
+    }
+
+    /// Organize does not ship Pitty, and Pitty does not finish anyone's work.
+    #[test]
+    fn organize_is_a_connection_and_a_person_still_decides() {
+        let main = page().main;
+        assert!(main.contains(r#"href="/organize/""#));
+        assert!(main.contains("no way to mark one done"));
+        for claim in [
+            "included with Organize",
+            "comes with Organize",
+            "part of Organize",
+        ] {
+            assert!(!main.contains(claim), "{claim}");
         }
     }
 

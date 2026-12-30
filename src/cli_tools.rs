@@ -44,14 +44,21 @@ pub fn run(args: &Args, prompt: String) -> Result<(), String> {
     let worker = std::thread::Builder::new()
         .name("pitty-cli-tools".into())
         .spawn(move || {
-            let result = chat::request_with_tools(
-                &worker_args,
-                &payload,
-                worker_cancel,
-                local,
-                events_tx,
-                worker_policy,
-            );
+            let result = (|| {
+                let mut kit: chat::Kit = local.into();
+                if worker_args.organize {
+                    let (connection, _) = crate::organize_connection(&worker_args, &worker_cancel)?;
+                    kit.organize = Some(Arc::new(connection));
+                }
+                chat::request_with_tools(
+                    &worker_args,
+                    &payload,
+                    worker_cancel,
+                    kit,
+                    events_tx,
+                    worker_policy,
+                )
+            })();
             let _ = result_tx.send(result);
         })
         .map_err(|e| format!("Cannot start request: {e}"))?;
@@ -118,6 +125,7 @@ fn receive_result(
                 detail,
                 review,
                 response,
+                ..
             }) => {
                 let answer = if cancel.load(Ordering::SeqCst) {
                     Answer::Deny
@@ -139,7 +147,15 @@ fn receive_result(
                     diagnostic(&pitty_ui::sanitize(&summary));
                 }
             }
-            Ok(chat::ToolEvent::Completed { summary, output }) => {
+            Ok(chat::ToolEvent::Said(text)) => {
+                if show_progress && !cancel.load(Ordering::SeqCst) {
+                    diagnostic(&pitty_ui::sanitize(&text));
+                }
+            }
+            Ok(chat::ToolEvent::Started(_) | chat::ToolEvent::Running(_)) => {}
+            Ok(chat::ToolEvent::Completed {
+                summary, output, ..
+            }) => {
                 if show_progress {
                     diagnostic(&pitty_ui::sanitize(&summary));
                     if !output.trim().is_empty() {
@@ -428,6 +444,7 @@ mod tests {
                 ])),
             },
             truncated: false,
+            turn_limit: false,
         }
     }
 
@@ -509,6 +526,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             events_tx
                 .send(chat::ToolEvent::Approval {
+                    call: None,
                     summary: "Write fixture".into(),
                     detail: "fixture only; no file is written".into(),
                     review: chat::Review::Action,
@@ -542,6 +560,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             events_tx
                 .send(chat::ToolEvent::Approval {
+                    call: None,
                     summary: "Must not execute".into(),
                     detail: String::new(),
                     review: chat::Review::Action,

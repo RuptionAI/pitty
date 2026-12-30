@@ -4,18 +4,27 @@ mod guide;
 mod index;
 mod mcp;
 mod not_found;
+mod organize;
 mod video;
 
 use crate::layout::Page;
 
 /// Public pages, in sitemap order.
-pub const INDEXED: &[&str] = &["/", "/download/", "/guide/", "/mcp/", "/demo/"];
+pub const INDEXED: &[&str] = &[
+    "/",
+    "/download/",
+    "/guide/",
+    "/organize/",
+    "/mcp/",
+    "/demo/",
+];
 
 pub fn all() -> Vec<Page> {
     vec![
         index::page(),
         download::page(),
         guide::page(),
+        organize::page(),
         mcp::page(),
         video::page(),
         not_found::page(),

@@ -99,6 +99,7 @@ impl App {
             task.to_string(),
             crate::agents::ToolAccess {
                 roots,
+                organize: self.organize_on(),
                 events,
                 policy: self.policy.clone(),
             },

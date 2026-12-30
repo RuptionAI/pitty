@@ -75,10 +75,11 @@ impl Default for Manager {
         }
     }
 }
-/// What a worker needs for local tools: its folders, where reviews and
-/// progress go, and the session's shared approval policy.
+/// What a worker needs for tools: its folders, the Organize connection when it
+/// is on, where reviews and progress go, and the session's approval policy.
 pub struct ToolAccess {
     pub roots: Vec<std::path::PathBuf>,
+    pub organize: Option<Arc<crate::organize::Connection>>,
     pub events: mpsc::Sender<chat::ToolEvent>,
     pub policy: chat::Policy,
 }
@@ -94,15 +95,9 @@ impl Manager {
     ) -> Result<usize, String> {
         self.start_with(name, args, messages, task, move |args, payload, cancel| {
             if args.tools != crate::ToolsSetting::Off {
-                let runtime = crate::local_tools::LocalTools::new(access.roots)?;
-                chat::request_with_tools(
-                    &args,
-                    payload,
-                    cancel,
-                    runtime,
-                    access.events,
-                    access.policy,
-                )
+                let mut kit: chat::Kit = crate::local_tools::LocalTools::new(access.roots)?.into();
+                kit.organize = access.organize;
+                chat::request_with_tools(&args, payload, cancel, kit, access.events, access.policy)
             } else {
                 chat::request(&args, payload, cancel)
             }
@@ -321,6 +316,7 @@ mod tests {
         ChatReply {
             message,
             truncated: false,
+            turn_limit: false,
         }
     }
     fn collect(manager: &mut Manager, running: usize) -> Vec<Completion> {

@@ -1,16 +1,20 @@
-use crate::{Args, chat, engine, interface::InterfaceKind};
+use crate::{
+    Args, chat, engine,
+    history::{self, Conversation},
+    interface::InterfaceKind,
+};
 mod folder_browser;
 mod mouse_selection;
+mod organize_view;
 mod task_view;
 mod tools_view;
 mod transcript_view;
 use folder_browser::FolderResult;
-use pitty_core::{COMMANDS, ChatReply, ChatRequest, MODEL, Message};
+use pitty_core::{COMMANDS, ChatReply, ChatRequest, Message};
 use pitty_ui::{Editor, Frame, Key, Style, Terminal, sanitize, width, wrap, wrap_words};
-use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -23,30 +27,6 @@ use std::{
 use task_view::elapsed;
 fn clean(s: &str) -> String {
     sanitize(s)
-}
-fn history_file(path: &std::path::Path) -> io::Result<fs::File> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other("not a regular history file"));
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        const FLAGS: i32 = 0x4 | 0x100;
-        #[cfg(target_os = "linux")]
-        const FLAGS: i32 = 0x800 | 0x20000;
-        options.custom_flags(FLAGS);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("history file changed type"));
-    }
-    Ok(file)
-}
-fn default_model() -> String {
-    MODEL.into()
 }
 /// Fallback when the terminal does not report its background: COLORFGBG is
 /// "foreground;background" (sometimes with a middle field), using ANSI color
@@ -214,36 +194,6 @@ fn accept_key(kind: InterfaceKind, key: &str) -> Result<(), String> {
     }
     Ok(())
 }
-#[derive(Clone, Serialize, Deserialize)]
-struct Conversation {
-    id: String,
-    title: String,
-    messages: Vec<Message>,
-    updated: u128,
-    #[serde(default = "default_model")]
-    model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent_name: Option<String>,
-    #[serde(default)]
-    actions: Vec<tools_view::ActionRecord>,
-}
-impl Conversation {
-    fn new(model: &str) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        Self {
-            id: format!("{now}-{}", std::process::id()),
-            title: "New chat".into(),
-            messages: vec![],
-            updated: now,
-            model: model.into(),
-            agent_name: None,
-            actions: Vec::new(),
-        }
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Theme {
     Auto,
@@ -305,6 +255,7 @@ enum Picker {
     Models,
     Copy,
     Files,
+    Work,
 }
 
 struct App {
@@ -316,7 +267,7 @@ struct App {
     pending_started: Option<Instant>,
     pending_tools: bool,
     pending_stopping: bool,
-    pending_actions: Vec<tools_view::ActionRecord>,
+    pending_actions: Vec<history::ActionRecord>,
     tool_streams: Vec<tools_view::ToolStream>,
     approvals: std::collections::VecDeque<tools_view::Approval>,
     approval_painted: Option<Instant>,
@@ -344,6 +295,8 @@ struct App {
     tick: usize,
     history_dir: Option<PathBuf>,
     key_mode: bool,
+    /// Pitty was started only to save a key (`--login`): whether it has.
+    login: Option<bool>,
     /// A draft held while the key field asks for a missing API key.
     key_return: Option<String>,
     /// The terminal reported (or COLORFGBG implies) a dark background.
@@ -361,6 +314,14 @@ struct App {
     models_rx: Option<Receiver<Result<Vec<chat::Model>, String>>>,
     /// Model servers found on this computer by `/local`.
     local_rx: Option<Receiver<Vec<crate::local::Server>>>,
+    /// The workspace in Organize. The model may use it while `args.organize`.
+    organize: Option<Arc<crate::organize::Connection>>,
+    organize_items: Vec<crate::organize::Item>,
+    organize_opening: Option<organize_view::Opening>,
+    /// A task to stage once the masked field has a key.
+    organize_task: Option<u64>,
+    /// Which key the masked field asks for.
+    key_for: organize_view::KeyFor,
     /// Ask or Auto, shared with every running request (see `chat::Policy`).
     policy: chat::Policy,
     picker: Option<Picker>,
@@ -382,12 +343,13 @@ struct App {
     peer_open: bool,
     peer_art: bool,
 }
-fn history_dir() -> Option<PathBuf> {
-    crate::paths::data_dir().map(|dir| dir.join("chats"))
-}
 impl App {
     fn new(args: Args) -> Self {
-        let dir = if args.no_history { None } else { history_dir() };
+        let dir = if args.no_history {
+            None
+        } else {
+            history::dir()
+        };
         let mut chats = vec![];
         let mut loaded_bytes = 0usize;
         if let Some(dir) = &dir
@@ -401,32 +363,10 @@ impl App {
                     break;
                 }
                 if entry.path().extension().is_some_and(|s| s == "json")
-                    && let Ok(file) = history_file(&entry.path())
+                    && let Some((chat, bytes)) = history::read(&entry.path())
                 {
-                    let mut body = String::new();
-                    if file.take(92_274_689).read_to_string(&mut body).is_ok()
-                        && body.len() <= 92_274_688
-                        && let Ok(mut chat) = serde_json::from_str::<Conversation>(&body)
-                        && !chat.id.is_empty()
-                        && chat.id.chars().all(|c| c.is_ascii_digit() || c == '-')
-                    {
-                        loaded_bytes += body.len();
-                        if chat.messages.last().is_some_and(|m| m.role == "user") {
-                            let mut recovered =
-                                "The previous request ended before its final reply.".to_string();
-                            if !chat.actions.is_empty() {
-                                recovered.push_str("\n\nRecorded local actions:\n");
-                                for action in chat.actions.iter().rev().take(16).rev() {
-                                    recovered.push_str(&format!(
-                                        "\n{}\n{}\n",
-                                        action.summary, action.output
-                                    ));
-                                }
-                            }
-                            chat.messages.push(tools_view::assistant(recovered));
-                        }
-                        chats.push(chat);
-                    }
+                    loaded_bytes += bytes;
+                    chats.push(chat);
                 }
             }
         }
@@ -471,6 +411,7 @@ impl App {
             tick: 0,
             history_dir: dir,
             key_mode: false,
+            login: None,
             key_return: None,
             dark_terminal: false,
             theme: Theme::Auto,
@@ -485,6 +426,11 @@ impl App {
             models: vec![],
             models_rx: None,
             local_rx: None,
+            organize: None,
+            organize_items: Vec::new(),
+            organize_opening: None,
+            organize_task: None,
+            key_for: organize_view::KeyFor::Chat,
             policy: chat::Policy::new(auto),
             picker: None,
             picker_index: 0,
@@ -543,6 +489,7 @@ impl App {
         hints.push("/interface     openrouter, openai, or a compatible URL".into());
         hints.push("/help          every command and shortcut".into());
         hints.push("/peer          chat with another Pitty; nothing is stored".into());
+        hints.push("/organize      work assigned to Pitty in Organize by Hottub".into());
         hints
     }
     fn save_conversation(&mut self, index: usize) -> bool {
@@ -553,37 +500,7 @@ impl App {
         if chat.messages.is_empty() {
             return true;
         }
-        let result = (|| -> io::Result<()> {
-            fs::create_dir_all(dir)?;
-            let path = dir.join(format!("{}.json", chat.id));
-            let temp = dir.join(format!(
-                "{}.{}.{}.tmp",
-                chat.id,
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            let write = (|| -> io::Result<()> {
-                file.write_all(&serde_json::to_vec_pretty(chat)?)?;
-                file.sync_all()?;
-                fs::rename(&temp, &path)
-            })();
-            if write.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            write
-        })();
-        if let Err(error) = result {
+        if let Err(error) = history::save(dir, chat) {
             self.status = format!("Could not save history: {error}");
             false
         } else {
@@ -803,6 +720,7 @@ impl App {
             Picker::Models => "↑↓ choose · Enter select · Tab free/all · Ctrl+R refresh · Esc back",
             Picker::Copy => "↑↓ choose · Enter copy · PgUp/PgDn preview · Esc back",
             Picker::Files => "↑↓ choose · Enter open/attach · ← parent · Ctrl+R refresh · Esc back",
+            Picker::Work => "↑↓ choose · Enter puts it in your message · Esc back",
         }
         .into();
     }
@@ -1024,10 +942,10 @@ impl App {
             self.handle_files(key);
             return;
         }
-        let count = if self.picker == Some(Picker::Models) {
-            self.model_matches().len()
-        } else {
-            self.copy_matches().len()
+        let count = match self.picker {
+            Some(Picker::Models) => self.model_matches().len(),
+            Some(Picker::Work) => self.organize_matches().len(),
+            _ => self.copy_matches().len(),
         };
         match key {
             Key::Escape => self.close_picker(),
@@ -1068,6 +986,11 @@ impl App {
                         if let Err(e) = chosen {
                             self.status = e;
                         }
+                    }
+                } else if self.picker == Some(Picker::Work) {
+                    if let Some(item) = self.organize_matches().get(self.picker_index) {
+                        self.close_picker();
+                        self.stage_item(item);
                     }
                 } else if let Some(item) = self.copy_matches().get(self.picker_index) {
                     let text = item.text.clone();
@@ -1164,6 +1087,7 @@ impl App {
                     return Err("Type /key alone, then paste into the masked field.".into());
                 }
                 self.key_mode = true;
+                self.key_for = organize_view::KeyFor::Chat;
                 self.input.clear();
                 self.status = match self.args.interface {
                     InterfaceKind::OpenRouter => {
@@ -1245,7 +1169,7 @@ impl App {
                 }
                 // Remove the saved copy even if /history off was used later
                 // in this session; a deleted chat must not return on restart.
-                if let Some(dir) = self.history_dir.clone().or_else(history_dir) {
+                if let Some(dir) = self.history_dir.clone().or_else(history::dir) {
                     let p = dir.join(format!("{}.json", self.chats[self.active].id));
                     match fs::remove_file(p) {
                         Ok(()) => {}
@@ -1312,7 +1236,7 @@ impl App {
             "history" => {
                 match arg {
                     "on" => {
-                        self.history_dir = history_dir();
+                        self.history_dir = history::dir();
                         self.args.no_history = false;
                     }
                     "off" => {
@@ -1454,6 +1378,7 @@ impl App {
                 );
             }
             "web" => self.web_command(arg)?,
+            "organize" => self.organize_command(arg)?,
             "status" => self.panel(
                 "Session settings",
                 vec![
@@ -1499,6 +1424,17 @@ impl App {
                                 format!("on, {} ({})", provider.label(), provider.destination())
                             }
                             Err(error) => format!("unavailable: {error}"),
+                        }
+                    ),
+                    format!(
+                        "Organize: {}",
+                        match self.organize_on() {
+                            Some(connection) => format!(
+                                "on, as {} at {}. What the model would send there waits for Y in ask",
+                                connection.agent(),
+                                connection.host()
+                            ),
+                            None => "off (/organize lists the work assigned to Pitty)".into(),
                         }
                     ),
                     format!("Output limit: {} tokens", self.args.max_tokens),
@@ -2153,6 +2089,7 @@ impl App {
             && !peer_command
             && (self.pending.is_some()
                 || self.models_rx.is_some()
+                || self.organize_opening.is_some()
                 || (self.folder_rx.is_some() && !self.folder_abandoned))
         {
             self.status = "A request is active. Ctrl+C stops it.".into();
@@ -2249,6 +2186,7 @@ impl App {
         if !key_configured(&self.args) {
             self.key_return = Some(raw);
             self.input.clear();
+            self.key_for = organize_view::KeyFor::Chat;
             self.key_mode = true;
             self.panel = None;
             self.status = match self.args.interface {
@@ -2314,12 +2252,15 @@ impl App {
         let roots = self.tool_roots();
         let events = self.tool_channel("Pitty".into(), cancel.clone());
         let policy = self.policy.clone();
+        let organize = self.organize_on();
         std::thread::spawn(move || {
             let result = if args.tools != crate::ToolsSetting::Off {
                 roots
                     .and_then(crate::local_tools::LocalTools::new)
                     .and_then(|runtime| {
-                        chat::request_with_tools(&args, &request, cancel, runtime, events, policy)
+                        let mut kit: chat::Kit = runtime.into();
+                        kit.organize = organize;
+                        chat::request_with_tools(&args, &request, cancel, kit, events, policy)
                     })
             } else {
                 chat::request(&args, &request, cancel)
@@ -2328,6 +2269,7 @@ impl App {
         });
     }
     fn cancel_request(&mut self) {
+        self.stop_organize();
         if self.pending_tools && self.pending.is_some() {
             if let Some(cancel) = &self.cancel {
                 cancel.store(true, Ordering::SeqCst);
@@ -2363,6 +2305,7 @@ impl App {
         changed |= self.receive_tools();
         changed |= self.receive_folder();
         changed |= self.receive_agents();
+        changed |= self.receive_organize();
         if let Some(result) = self.pending.as_ref().and_then(|r| match r.try_recv() {
             Ok(v) => Some(v),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2482,6 +2425,22 @@ impl App {
             return Err("API key exceeds the 4096-byte limit.".into());
         }
         accept_key(self.args.interface, &key)?;
+        let path = self.write_key(self.args.interface.key_var(), &key)?;
+        self.args.key_file = Some(path);
+        self.login = self.login.map(|_| true);
+        self.input.clear();
+        self.key_mode = false;
+        self.status = if let Some(draft) = self.key_return.take() {
+            self.input.set(&draft);
+            "API key saved privately. Press Enter to send your message.".into()
+        } else {
+            "API key saved privately. It was not sent anywhere.".into()
+        };
+        Ok(())
+    }
+    /// Save one credential in the key file, which only its owner can read, and
+    /// keep every other entry.
+    fn write_key(&self, name: &str, key: &str) -> Result<PathBuf, String> {
         let chosen = self
             .args
             .key_file
@@ -2502,7 +2461,7 @@ impl App {
             Ok(_) => return Err("The key path is not a small regular file.".into()),
             Err(_) => String::new(),
         };
-        let contents = key_file_contents(&existing, self.args.interface.key_var(), &key);
+        let contents = key_file_contents(&existing, name, key);
         let parent = path.parent().ok_or("Invalid key path")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let temp = parent.join(format!(
@@ -2530,16 +2489,7 @@ impl App {
             let _ = fs::remove_file(&temp);
         }
         result.map_err(|e| e.to_string())?;
-        self.args.key_file = Some(path);
-        self.input.clear();
-        self.key_mode = false;
-        self.status = if let Some(draft) = self.key_return.take() {
-            self.input.set(&draft);
-            "API key saved privately. Press Enter to send your message.".into()
-        } else {
-            "API key saved privately. It was not sent anywhere.".into()
-        };
-        Ok(())
+        Ok(path)
     }
     fn scroll_view(&mut self, up: bool, rows: usize) {
         if self.panel.is_some() {
@@ -2569,11 +2519,11 @@ impl App {
         }
         self.clear_mouse_selection();
         match self.picker {
-            Some(Picker::Models | Picker::Files) => {
-                let count = if self.picker == Some(Picker::Files) {
-                    self.file_matches().len()
-                } else {
-                    self.model_matches().len()
+            Some(Picker::Models | Picker::Files | Picker::Work) => {
+                let count = match self.picker {
+                    Some(Picker::Files) => self.file_matches().len(),
+                    Some(Picker::Work) => self.organize_matches().len(),
+                    _ => self.model_matches().len(),
                 };
                 self.picker_index = if up {
                     self.picker_index.saturating_sub(1)
@@ -2655,6 +2605,7 @@ impl App {
                 Key::Escape | Key::Ctrl('c') => {
                     self.input.clear();
                     self.key_mode = false;
+                    self.organize_task = None;
                     self.status = "Key entry canceled.".into();
                     if let Some(draft) = self.key_return.take() {
                         self.input.set(&draft);
@@ -2662,12 +2613,18 @@ impl App {
                     }
                 }
                 Key::Enter => {
-                    if let Err(e) = self.save_key() {
+                    let saved = match self.key_for {
+                        organize_view::KeyFor::Chat => self.save_key(),
+                        organize_view::KeyFor::Organize => self.save_organize_key(),
+                    };
+                    if let Err(e) = saved {
                         self.status = e;
                     }
                 }
                 other => self.input.edit(&other),
             }
+            // --login ends with the field, whether a key was saved or not.
+            self.quit |= self.login.is_some() && !self.key_mode;
             return;
         }
 
@@ -2721,6 +2678,7 @@ impl App {
                 } else {
                     let active = self.pending.is_some()
                         || self.models_rx.is_some()
+                        || self.organize_opening.is_some()
                         || (self.folder_rx.is_some() && !self.folder_abandoned)
                         || self
                             .agents
@@ -2858,6 +2816,8 @@ impl App {
     ) {
         if self.picker == Some(Picker::Files) {
             self.draw_files(frame, (x, y, w, h), colors);
+        } else if self.picker == Some(Picker::Work) {
+            self.draw_organize(frame, (x, y, w, h), colors);
         } else if self.picker == Some(Picker::Models) {
             let matches = self.model_matches();
             self.picker_index = self.picker_index.min(matches.len().saturating_sub(1));
@@ -3528,7 +3488,9 @@ impl App {
             frame.text(
                 margin + 3,
                 input_y + 1,
-                if self.key_mode {
+                if self.key_mode && self.key_for == organize_view::KeyFor::Organize {
+                    "Paste the agent key from Organize (hidden)"
+                } else if self.key_mode {
                     "Paste your API key (hidden)"
                 } else if self.peer_art {
                     "ASCII art · Alt+Enter newline · Enter places · Esc cancels"
@@ -3597,11 +3559,18 @@ impl App {
                 Some(Picker::Files) => Some("Enter open/attach · Esc back"),
                 Some(Picker::Models) => Some("Enter select · Esc back"),
                 Some(Picker::Copy) => Some("Enter copy · Esc back"),
+                Some(Picker::Work) => Some("Enter choose · Esc back"),
                 None => None,
             }
         };
+        // Said only while it is on: most people have no workspace there.
+        let organize = if self.organize_on().is_some() {
+            " · organize ON"
+        } else {
+            ""
+        };
         let info = format!(
-            "{} tokens · web {} · tools {} · history {}",
+            "{} tokens · web {}{organize} · tools {} · history {}",
             self.args.max_tokens,
             if self.args.web { "ON" } else { "off" },
             self.args.tools.label(),
@@ -3622,7 +3591,7 @@ impl App {
             );
         } else {
             let left = format!(
-                "{} tok · web {} · tools {}",
+                "{} tok · web {}{organize} · tools {}",
                 self.args.max_tokens,
                 if self.args.web { "ON" } else { "off" },
                 if self.args.tools == crate::ToolsSetting::Auto {
@@ -3655,6 +3624,33 @@ pub fn run(args: Args) -> Result<(), String> {
         );
     }
     let mut app = App::new(args);
+    if app.args.organize || app.args.work.is_some() {
+        // On only once Organize has accepted the key.
+        app.args.organize = false;
+        app.open_organize(app.args.work.flatten())?;
+    }
+    interact(&mut app)
+}
+
+/// `--login`: the masked key field and nothing else. Ends once a key is saved.
+pub fn login(args: Args) -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("pitty --login needs a terminal to paste a key into.".into());
+    }
+    let mut args = args;
+    args.no_history = true;
+    let mut app = App::new(args);
+    app.command("key", "")?;
+    app.login = Some(false);
+    interact(&mut app)?;
+    if app.login != Some(true) {
+        return Err("No key was saved.".into());
+    }
+    println!("The key is saved on this computer. It was not sent anywhere.");
+    Ok(())
+}
+
+fn interact(app: &mut App) -> Result<(), String> {
     // A closed terminal tab (SIGHUP), `kill` (SIGTERM), or an external SIGINT
     // ends the session through the normal path: cancel requests, reap command
     // groups, restore the terminal. Declared before the terminal, so handling
@@ -3667,7 +3663,7 @@ pub fn run(args: Args) -> Result<(), String> {
             0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b) < 128.0
         })
         .unwrap_or_else(colorfgbg_dark);
-    with_worker_cleanup(&mut app, |app| {
+    with_worker_cleanup(app, |app| {
         let mut dirty = true;
         let mut size = (0, 0);
         let mut animated = Instant::now();
@@ -3794,8 +3790,10 @@ mod tests {
             assert!(worker_cancel.load(Ordering::SeqCst));
             events
                 .send(chat::ToolEvent::Completed {
+                    id: 1,
                     summary: "Fixture command stopped".into(),
                     output: "Cleanup completed".into(),
+                    failed: true,
                 })
                 .unwrap();
             sender.send(Err("Request canceled.".into())).unwrap();
@@ -3997,7 +3995,7 @@ mod tests {
     fn same_model_preserves_conversation_and_new_model_preserves_staged_draft() {
         let mut a = app();
         a.chats[0].messages.push(Message::user("existing".into()));
-        a.command("model", MODEL).unwrap();
+        a.command("model", pitty_core::MODEL).unwrap();
         assert_eq!(a.chats.len(), 1);
         a.input.set("draft");
         a.attachments.push(pitty_core::Attachment {
@@ -4207,6 +4205,7 @@ mod tests {
         tx.send(Ok(ChatReply {
             message,
             truncated: false,
+            turn_limit: false,
         }))
         .unwrap();
         assert!(a.receive());
@@ -4314,7 +4313,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&path).unwrap();
-        assert!(history_file(&path).is_err());
+        assert!(history::open(&path).is_err());
         let fifo = path.join("blocked.json");
         assert!(
             Command::new("mkfifo")
@@ -4323,11 +4322,11 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(history_file(&fifo).is_err());
+        assert!(history::open(&fifo).is_err());
         fs::write(path.join("good.json"), "{}").unwrap();
         std::os::unix::fs::symlink(path.join("good.json"), path.join("link.json")).unwrap();
-        assert!(history_file(&path.join("link.json")).is_err());
-        assert!(history_file(&path.join("good.json")).is_ok());
+        assert!(history::open(&path.join("link.json")).is_err());
+        assert!(history::open(&path.join("good.json")).is_ok());
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
@@ -4365,6 +4364,36 @@ mod tests {
         a.handle(Key::Escape);
         assert!(!a.key_mode);
         assert_eq!(a.input.value(), "Hello there");
+    }
+    #[test]
+    fn login_ends_with_the_key_field_and_says_whether_one_was_saved() {
+        let path = env::temp_dir().join(format!("pitty-login-{}.env", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let start = || {
+            let words = ["pitty", "--login", "--no-history", "--key-file"];
+            let mut app = App::new(
+                Args::try_parse_from(words.into_iter().chain([path.to_str().unwrap()])).unwrap(),
+            );
+            app.command("key", "").unwrap();
+            app.login = Some(false);
+            app
+        };
+        let mut app = start();
+        app.handle(Key::Escape);
+        assert!(app.quit && app.login == Some(false) && !path.exists());
+        let mut app = start();
+        app.input.set("not-a-key");
+        app.handle(Key::Enter);
+        assert!(!app.quit && app.key_mode, "a wrong key can be corrected");
+        app.input.set("sk-or-fixture-only-for-this-test");
+        app.handle(Key::Enter);
+        assert!(app.quit && app.login == Some(true));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("sk-or-fixture-only-for-this-test")
+        );
+        let _ = fs::remove_file(&path);
     }
     #[test]
     fn key_updates_keep_other_dotenv_entries() {
@@ -4434,9 +4463,9 @@ mod tests {
     fn direct_command_output_is_labeled_as_a_command() {
         let messages = vec![
             Message::user("/run ls".into()),
-            tools_view::assistant("total 0".into()),
+            history::assistant("total 0".into()),
             Message::user("What changed?".into()),
-            tools_view::assistant("Nothing.".into()),
+            history::assistant("Nothing.".into()),
         ];
         assert!(tools_view::is_command_result(&messages, 1));
         assert!(!tools_view::is_command_result(&messages, 3));

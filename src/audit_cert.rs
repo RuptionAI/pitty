@@ -12,15 +12,15 @@
 
 use leanrust::{ensures, input, noninterference, trusted, unhackable};
 
-/// `1` when `actor` is 1..=3 and `decision` is 1..=6. Otherwise `0`.
+/// `1` when `actor` is 1..=4 and `decision` is 1..=6. Otherwise `0`.
 #[unhackable]
 #[noninterference]
 #[trusted]
 #[ensures(
-    "old(actor) >= 1 && old(actor) <= 3 && old(decision) >= 1 && old(decision) <= 6 -> result == 1"
+    "old(actor) >= 1 && old(actor) <= 4 && old(decision) >= 1 && old(decision) <= 6 -> result == 1"
 )]
 #[ensures(
-    "old(actor) < 1 || old(actor) > 3 || old(decision) < 1 || old(decision) > 6 -> result == 0"
+    "old(actor) < 1 || old(actor) > 4 || old(decision) < 1 || old(decision) > 6 -> result == 0"
 )]
 #[input(actor, trusted)]
 #[input(decision, trusted)]
@@ -28,7 +28,7 @@ pub(crate) fn admit(actor: u64, decision: u64) -> u64 {
     if actor < 1 {
         return 0;
     }
-    if actor > 3 {
+    if actor > 4 {
         return 0;
     }
     if decision < 1 {
@@ -90,6 +90,7 @@ fn actor_code(actor: &str) -> u64 {
         "user" => 1,
         "session" => 2,
         "mcp" => 3,
+        "acp" => 4,
         _ => 0,
     }
 }
@@ -112,7 +113,7 @@ mod tests {
 
     #[test]
     fn names_are_the_codes_the_kernel_admits() {
-        let actors = ["user", "session", "mcp"];
+        let actors = ["user", "session", "mcp", "acp"];
         let decisions = ["approved", "declined", "auto", "refused", "ran", "failed"];
         for actor in actors {
             for decision in decisions {
@@ -123,7 +124,7 @@ mod tests {
         assert!(!known("user", "maybe"));
         assert!(!known("", ""));
         assert_eq!(admit(0, 1), 0);
-        assert_eq!(admit(4, 1), 0);
+        assert_eq!(admit(5, 1), 0);
         assert_eq!(admit(1, 0), 0);
         assert_eq!(admit(1, 7), 0);
         assert_eq!(admit(2, 5), 1);

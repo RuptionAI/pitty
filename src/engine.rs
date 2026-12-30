@@ -86,16 +86,10 @@ mod tests {
     #[test]
     fn wasm_commands_and_literal_slashes() {
         assert_eq!(parse("/tokens 4096").unwrap()["name"], "tokens");
-        for command in [
-            "tools",
-            "run",
-            "exec",
-            "actions",
-            "audit",
-            "interface",
-            "peer",
-        ] {
-            assert_eq!(parse(&format!("/{command}")).unwrap()["name"], command);
+        // The committed engine must know every command this source lists. When
+        // it does not, rebuild it: see CONTRIBUTING.md.
+        for (command, _, _) in pitty_core::COMMANDS {
+            assert_eq!(parse(&format!("/{command}")).unwrap()["name"], *command);
         }
         assert_eq!(parse("/unknown").unwrap()["kind"], "error");
         assert_eq!(parse("//etc/example").unwrap()["text"], "/etc/example");

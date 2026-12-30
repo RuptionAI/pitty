@@ -1,9 +1,13 @@
 //! Local stdio MCP adapter. It never opens a network listener or loads API keys.
 //! Protocol: https://modelcontextprotocol.io/specification/2025-11-25
-use crate::{Args, ToolsSetting, local_tools::LocalTools};
+use crate::{
+    Args, ToolsSetting,
+    local_tools::LocalTools,
+    stdio::{POLL_INTERVAL, Transport, read_frame, rpc_error, rpc_result, valid_id},
+};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,10 +19,10 @@ use std::{
 
 const CURRENT_PROTOCOL: &str = "2025-11-25";
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const INPUT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WORKERS: usize = 4;
 const MAX_BATCH: usize = 32;
-const POLL_INTERVAL: Duration = Duration::from_millis(40);
+/// A client that stops reading replies ends the session after this long.
+const STALL_LIMIT: Duration = Duration::from_secs(2);
 const SENSITIVE_READ: &str = "Declined: this path may contain credentials. Pitty never reads credential-like files over MCP, in any --tools mode, because it cannot ask its user for approval here.";
 
 pub fn run(args: &Args) -> Result<(), String> {
@@ -30,7 +34,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     }
     let cwd = std::env::current_dir().map_err(|e| format!("Cannot read working folder: {e}"))?;
     let tools = LocalTools::new(vec![cwd])?;
-    let stdout = output::Transport::stdout()?;
+    let stdout = Transport::stdout("MCP", STALL_LIMIT)?;
     // SIGHUP matters when the server was started from a terminal: closing it
     // must stop and reap local commands rather than orphan them.
     let _handlers = crate::signals::install(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP])?;
@@ -45,7 +49,7 @@ pub fn run(args: &Args) -> Result<(), String> {
 fn serve(
     mut server: Server,
     input: impl Read + Send + 'static,
-    mut output: output::Transport,
+    mut output: Transport,
     stopped: impl Fn() -> bool,
 ) -> Result<(), String> {
     // The bounded queue applies backpressure to clients that write faster
@@ -120,205 +124,13 @@ fn serve(
 }
 
 #[cfg(test)]
-fn send(output: &mut impl Write, value: &Value) -> Result<(), String> {
+fn send(output: &mut impl io::Write, value: &Value) -> Result<(), String> {
     serde_json::to_writer(&mut *output, value)
         .map_err(|e| format!("Cannot write MCP response: {e}"))?;
     output
         .write_all(b"\n")
         .and_then(|()| output.flush())
         .map_err(|e| format!("Cannot write MCP response: {e}"))
-}
-
-// A host that stops consuming stdout must not strand active subprocesses, so
-// every reply has a two-second deadline. Writes block on a dedicated thread
-// while the protocol loop enforces that deadline. Making the descriptor
-// nonblocking instead would change its shared open file description: when
-// stdin and stdout are one terminal or socket, as in a manual launch from a
-// shell, stdin reads would then fail with EAGAIN.
-mod output {
-    use super::*;
-    use std::{
-        fs::File,
-        sync::mpsc::{Receiver, SyncSender},
-        time::Instant,
-    };
-    const STALL_LIMIT: Duration = Duration::from_secs(2);
-    pub(super) struct Transport {
-        file: Arc<File>,
-        frames: Option<SyncSender<Vec<u8>>>,
-        written: Receiver<io::Result<()>>,
-        writer: Option<JoinHandle<()>>,
-        busy: bool,
-        vanished: bool,
-    }
-    impl Transport {
-        /// Writes through a duplicate of fd 1, so Rust's global stdout lock is
-        /// never held by a blocked writer.
-        #[cfg(unix)]
-        pub(super) fn stdout() -> Result<Self, String> {
-            use std::os::fd::BorrowedFd;
-            // SAFETY: stdout fd 1 remains owned by the process. Cloning
-            // obtains a separately owned descriptor, without closing fd 1.
-            let fd = unsafe { BorrowedFd::borrow_raw(1) }
-                .try_clone_to_owned()
-                .map_err(|e| format!("Cannot open MCP stdout: {e}"))?;
-            Self::new(File::from(fd))
-        }
-        #[cfg(not(unix))]
-        pub(super) fn stdout() -> Result<Self, String> {
-            Err("MCP local tools currently require macOS or Linux.".into())
-        }
-        pub(super) fn new(file: File) -> Result<Self, String> {
-            let file = Arc::new(file);
-            let target = file.clone();
-            let (frames, queue) = mpsc::sync_channel::<Vec<u8>>(1);
-            let (done, written) = mpsc::sync_channel(1);
-            let writer = std::thread::Builder::new()
-                .name("pitty-mcp-output".into())
-                .spawn(move || {
-                    for frame in queue {
-                        let result = (&*target).write_all(&frame);
-                        let failed = result.is_err();
-                        if done.send(result).is_err() || failed {
-                            return;
-                        }
-                    }
-                })
-                .map_err(|e| format!("Cannot start MCP output: {e}"))?;
-            Ok(Self {
-                file,
-                frames: Some(frames),
-                written,
-                writer: Some(writer),
-                busy: false,
-                vanished: false,
-            })
-        }
-        pub(super) fn send(
-            &mut self,
-            response: &Value,
-            stopped: impl Fn() -> bool,
-        ) -> Result<(), String> {
-            let stalled = "MCP stdout stalled for two seconds; local operations stopped.";
-            if self.busy {
-                return Err(stalled.into());
-            }
-            let mut bytes = serde_json::to_vec(response).map_err(|e| e.to_string())?;
-            bytes.push(b'\n');
-            // The queue is empty whenever no write is outstanding; it is
-            // closed only after a failed write has already been reported.
-            let queued = match &self.frames {
-                Some(frames) => frames.try_send(bytes).is_ok(),
-                None => false,
-            };
-            if !queued {
-                return Err("MCP output is closed.".into());
-            }
-            self.busy = true;
-            let deadline = Instant::now() + STALL_LIMIT;
-            loop {
-                if stopped() {
-                    return Err("MCP transport closed.".into());
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(stalled.into());
-                }
-                match self.written.recv_timeout(left.min(POLL_INTERVAL)) {
-                    Ok(Ok(())) => {
-                        self.busy = false;
-                        return Ok(());
-                    }
-                    Ok(Err(error)) => {
-                        self.busy = false;
-                        // The reader is gone: a client that vanished, not a failure.
-                        self.vanished = matches!(
-                            error.kind(),
-                            io::ErrorKind::BrokenPipe
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::NotConnected
-                                | io::ErrorKind::WriteZero
-                        );
-                        return Err(format!("Cannot write MCP response: {error}"));
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        self.busy = false;
-                        return Err("MCP output stopped unexpectedly.".into());
-                    }
-                }
-            }
-        }
-        /// True once the reading end has gone away, checked without writing:
-        /// POLLERR (Linux) or POLLHUP (macOS) for a closed pipe or socket.
-        /// The descriptor is ours and valid, so POLLNVAL only means it cannot
-        /// be polled, as for /dev/null on macOS; that is not a disconnect.
-        #[cfg(unix)]
-        pub(super) fn disconnected(&self) -> bool {
-            use std::os::fd::AsRawFd;
-            let mut fd = libc::pollfd {
-                fd: self.file.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: one live repr(C) pollfd; a zero timeout never blocks.
-            let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-            ready > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP) != 0
-        }
-        #[cfg(not(unix))]
-        pub(super) fn disconnected(&self) -> bool {
-            false
-        }
-        /// A write failed because the client stopped reading stdout.
-        pub(super) fn vanished(&self) -> bool {
-            self.vanished
-        }
-    }
-    impl Drop for Transport {
-        fn drop(&mut self) {
-            // An idle writer exits once its queue closes. A writer still
-            // blocked on a stalled descriptor is left to process exit.
-            self.frames = None;
-            if !self.busy
-                && let Some(writer) = self.writer.take()
-            {
-                let _ = writer.join();
-            }
-        }
-    }
-}
-
-fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
-    let mut frame = Vec::new();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return if frame.is_empty() {
-                Ok(None)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP messages must end with a newline.",
-                ))
-            };
-        }
-        let newline = available.iter().position(|&byte| byte == b'\n');
-        let count = newline.unwrap_or(available.len());
-        if frame.len().saturating_add(count) > INPUT_LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MCP message exceeds 8 MiB.",
-            ));
-        }
-        frame.extend_from_slice(&available[..count]);
-        reader.consume(count + usize::from(newline.is_some()));
-        if newline.is_some() {
-            if frame.last() == Some(&b'\r') {
-                frame.pop();
-            }
-            return Ok(Some(frame));
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -681,14 +493,6 @@ impl Drop for Server {
     }
 }
 
-fn valid_id(id: &Value) -> bool {
-    match id {
-        Value::String(text) => text.len() <= 1024,
-        Value::Number(number) => number.is_i64() || number.is_u64(),
-        _ => false,
-    }
-}
-
 fn read_only_name(name: &str) -> bool {
     matches!(name, "list_files" | "read_file" | "search_files")
 }
@@ -729,12 +533,6 @@ fn mcp_definitions(tools: &LocalTools, mode: ToolsSetting) -> Vec<Value> {
         .collect()
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":result})
-}
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-}
 fn tool_result(id: Value, outcome: Result<String, String>) -> Value {
     let (text, failed) = match outcome {
         Ok(text) => (text, false),
@@ -749,9 +547,10 @@ fn tool_result(id: Value, outcome: Result<String, String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stdio::INPUT_LIMIT;
     use std::{
         fs::File,
-        io::Cursor,
+        io::{Cursor, Write},
         os::fd::{AsRawFd, FromRawFd},
         time::Instant,
     };
@@ -971,7 +770,7 @@ mod tests {
         });
         let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_files","arguments":{"max_entries":1}}});
         let input = Cursor::new(format!("{HANDSHAKE}{call}\n").into_bytes());
-        let transport = output::Transport::new(write_end).unwrap();
+        let transport = Transport::new(write_end, "MCP", STALL_LIMIT).unwrap();
         serve(server(ToolsSetting::Ask), input, transport, || false).unwrap();
         let replies = replies(&collector.join().unwrap().unwrap());
         assert_eq!(replies.len(), 3, "{replies:?}");
@@ -999,7 +798,7 @@ mod tests {
             unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
         // As with a terminal, input and output share one open file description.
         let input = endpoint.try_clone().unwrap();
-        let transport = output::Transport::new(endpoint).unwrap();
+        let transport = Transport::new(endpoint, "MCP", STALL_LIMIT).unwrap();
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_NONBLOCK, 0);
         let worker = std::thread::spawn(move || {
@@ -1028,7 +827,7 @@ mod tests {
     fn closed_output_is_a_vanished_client() {
         let (read_end, write_end) = pipe();
         drop(read_end);
-        let mut transport = output::Transport::new(write_end).unwrap();
+        let mut transport = Transport::new(write_end, "MCP", STALL_LIMIT).unwrap();
         assert!(transport.disconnected());
         assert!(
             transport
@@ -1039,7 +838,7 @@ mod tests {
         let (read_end, write_end) = pipe();
         drop(read_end);
         let input = Cursor::new(HANDSHAKE.as_bytes().to_vec());
-        let transport = output::Transport::new(write_end).unwrap();
+        let transport = Transport::new(write_end, "MCP", STALL_LIMIT).unwrap();
         assert!(serve(server(ToolsSetting::Ask), input, transport, || false).is_ok());
         // An output poll cannot watch (macOS reports POLLNVAL for /dev/null)
         // is still a working output, not a vanished client.
@@ -1047,7 +846,7 @@ mod tests {
             .write(true)
             .open("/dev/null")
             .unwrap();
-        let mut transport = output::Transport::new(null).unwrap();
+        let mut transport = Transport::new(null, "MCP", STALL_LIMIT).unwrap();
         assert!(!transport.disconnected());
         assert!(
             transport

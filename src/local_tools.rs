@@ -114,6 +114,35 @@ impl PreparedTool {
             _ => self.summary.clone(),
         }
     }
+    /// The file, folder, or working directory this acts on.
+    pub fn path(&self) -> &Path {
+        match &self.operation {
+            Operation::List { location, .. }
+            | Operation::Read { location, .. }
+            | Operation::Search { location, .. }
+            | Operation::Write { location, .. }
+            | Operation::Command { location, .. } => &location.path,
+        }
+    }
+    pub fn command(&self) -> Option<&str> {
+        match &self.operation {
+            Operation::Command { command, .. } => Some(command),
+            _ => None,
+        }
+    }
+    /// A file's text before and after an edit, for an interface that draws the
+    /// difference. `None` when either side is too large to show.
+    pub fn change(&self) -> Option<(Option<&str>, &str)> {
+        let Operation::Write {
+            expected, content, ..
+        } = &self.operation
+        else {
+            return None;
+        };
+        let old = expected.as_ref().map(|file| file.content.as_str());
+        (content.len() <= MAX_WRITE && old.is_none_or(|old| old.len() <= MAX_WRITE))
+            .then_some((old, content.as_str()))
+    }
 }
 enum Operation {
     List {
@@ -1342,30 +1371,15 @@ impl Drop for RunningCommand {
         }
     }
 }
-fn execute_command(
-    command: &str,
-    cwd: &File,
-    path: &Path,
-    timeout: Duration,
-    cancel: Arc<AtomicBool>,
-) -> ToolResult<String> {
-    check_cancel(&cancel)?;
-    let mut process = Command::new("/bin/sh");
+/// Start from a cleared environment: a usable PATH and a few names that hold no
+/// credentials. API keys in Pitty's own environment are never passed on.
+pub(crate) fn clean_environment(process: &mut Command) -> ToolResult<()> {
     process
-        .arg("-c")
-        .arg(command)
         .env_clear()
-        .env(
-            "PATH",
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        )
         .env("LANG", "en_US.UTF-8")
         .env("TERM", "dumb")
         // Git fails instead of prompting; GIT_ASKPASS/SSH_ASKPASS stay cleared.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("GIT_TERMINAL_PROMPT", "0");
     for name in [
         "HOME",
         "TMPDIR",
@@ -1394,6 +1408,24 @@ fn execute_command(
         "PATH",
         std::env::join_paths(paths).map_err(|e| e.to_string())?,
     );
+    Ok(())
+}
+fn execute_command(
+    command: &str,
+    cwd: &File,
+    path: &Path,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> ToolResult<String> {
+    check_cancel(&cancel)?;
+    let mut process = Command::new("/bin/sh");
+    clean_environment(&mut process)?;
+    process
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let cwd_fd = cwd.as_raw_fd();
     // setsid and fchdir are async-signal-safe; the opened directory remains
     // alive through spawn. A new session has no controlling terminal, so

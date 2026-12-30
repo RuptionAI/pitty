@@ -5,6 +5,51 @@ All notable changes to Pitty are recorded here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+### Added
+
+- Work from Organize by Hottub. `/organize` connects a workspace with the agent
+  key an owner or admin gives Pitty, and lists the tasks, missions, answers,
+  and returned work that wait for it. No model is asked for that list.
+  `/organize TASK` and `pitty --work TASK` put one task into the composer as a
+  message you can change before you send it, and `pitty --work` prints the list
+  (`--json` for scripts). `--organize` turns the tools on in chat, one-shot
+  mode, and `--acp`; `/organize off` turns them off.
+- In Ask mode the model's reads in Organize run, and everything it would send
+  there shows for review first, word for word, with the task it is about. A
+  tool Pitty does not know waits too, whatever the server calls it. Pitty has
+  no way to mark a task done: a person accepts the work in Organize.
+- The agent key is saved only after Organize accepts it (`ORGANIZE_AGENT_KEY`,
+  in the environment or the key file). It goes to one https address, never
+  follows a redirect, and is removed from tool output, saved conversations,
+  and the decision log. Changes carry a request key, so sending one again after
+  a lost connection applies it once.
+- `pitty --acp` runs Pitty inside another program over the Agent Client
+  Protocol, version 1: an editor such as Zed or a JetBrains IDE, or your own
+  app. The host shows the chat and asks its user about each review, with an
+  edit as a file difference and a command word for word. An answer Pitty does
+  not recognize counts as no. Sessions can be loaded, resumed, copied, and
+  closed, are kept with the terminal's conversations, and offer Ask and Auto as
+  a session option.
+- In `--acp`, Pitty uses the stdio MCP servers the host hands it. They start
+  from the same cleared environment as commands, and each call waits for a
+  review in Ask mode.
+- `pitty --login` opens only the masked key field, saves the key, and exits.
+- `src/organize_cert.rs` marks the rules for what may reach Organize without a
+  review, and when a request may be sent again, for the LeanRust prover.
+
+### Changed
+
+- The status line shows what the model says between its tool calls, and one-shot
+  mode prints it to standard error.
+- `--json` replies include `turn_limit` when a request used all of its model
+  turns.
+- The decision log has a fourth actor, `acp`, for answers a host gave.
+- pitty.tech has a page about Organize, a fourth request in the home page demo,
+  editor setup on the MCP page, and a new icon that stays readable at tab size,
+  with a `/favicon.ico` for tools that ask for one.
+
 ## [0.8.0] - 2026-11-17
 
 ### Added
