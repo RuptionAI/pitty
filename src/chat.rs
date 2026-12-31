@@ -95,16 +95,8 @@ impl Model {
         )
     }
 }
-async fn canceled(flag: Arc<AtomicBool>) {
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-}
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())
+fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    crate::http::runtime()
 }
 /// Shared by the terminal and one-shot CLI, so web-off cannot drift between them.
 pub fn request_body(args: &Args, messages: Value) -> Value {
@@ -192,21 +184,223 @@ fn with_sources(mut text: String, sources: &[&str]) -> String {
     text
 }
 
-async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<String, String> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err("Response exceeds the local size limit.".into());
+async fn bounded_body(response: reqwest::Response, limit: usize) -> Result<String, String> {
+    crate::http::read_limited_text(
+        response,
+        limit,
+        "Response exceeds the local size limit.",
+        "Response is not UTF-8.",
+    )
+    .await
+}
+
+/// Parse an OpenAI-compatible Server-Sent Events (`text/event-stream`) reply
+/// into the canonical chat-completion JSON object while forwarding safe
+/// incremental text deltas to `on_delta`. Non-SSE responses transparently fall
+/// back to standard bounded JSON decoding.
+async fn read_chat_response(
+    mut response: reqwest::Response,
+    key: &str,
+    source: &str,
+    mut on_delta: impl FnMut(&str),
+) -> Result<Value, String> {
+    let status = response.status().as_u16();
+    let is_sse = (200..300).contains(&status)
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            });
+    if !is_sse {
+        let text = bounded_body(response, RESPONSE_LIMIT).await?;
+        return decode_response(status, &text, key, source);
     }
-    let mut bytes = Vec::new();
+
+    // Hold back a small tail when an API key is present so a key split across
+    // SSE chunks can never be emitted before secret checking catches it.
+    let guard_bytes = if key.is_empty() {
+        0
+    } else {
+        key.len().saturating_sub(1)
+    };
+    let mut raw_bytes = 0usize;
+    let mut line_buf = Vec::new();
+    let mut content = String::new();
+    let mut flushed_bytes = 0usize;
+    let mut finish_reason: Option<String> = None;
+    let mut tool_calls: Vec<SseToolCall> = Vec::new();
+    let mut reasoning_details: Vec<Value> = Vec::new();
+    let mut annotations: Vec<Value> = Vec::new();
+
+    let mut process_line = |line: &str| -> Result<(), String> {
+        let line = line.trim_end_matches('\r');
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|_| format!("{source} returned an invalid JSON chunk in the event stream."))?;
+        if chunk.get("error").is_some() {
+            return Err(decode_response(status, data, key, source).unwrap_err());
+        }
+        let Some(choice) = chunk.pointer("/choices/0") else {
+            return Ok(());
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            finish_reason = Some(reason.to_string());
+        }
+        let delta = &choice["delta"];
+        if let Some(piece) = delta.get("content").and_then(Value::as_str)
+            && !piece.is_empty()
+        {
+            if content.len().saturating_add(piece.len()) > RESPONSE_LIMIT {
+                return Err("Response exceeds the local size limit.".into());
+            }
+            content.push_str(piece);
+            if !key.is_empty() && content.contains(key) {
+                return Err(
+                    "Provider response contained the API credential; it was discarded.".into(),
+                );
+            }
+            // Only emit live text while no tool calls have started in this turn.
+            if tool_calls.is_empty() {
+                let mut safe_end = content.len().saturating_sub(guard_bytes);
+                while safe_end > flushed_bytes && !content.is_char_boundary(safe_end) {
+                    safe_end -= 1;
+                }
+                if safe_end > flushed_bytes {
+                    on_delta(&content[flushed_bytes..safe_end]);
+                    flushed_bytes = safe_end;
+                }
+            }
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let idx = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(tool_calls.len());
+                if idx >= 64 {
+                    continue;
+                }
+                while tool_calls.len() <= idx {
+                    tool_calls.push(SseToolCall::default());
+                }
+                let entry = &mut tool_calls[idx];
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    entry.id.push_str(id);
+                }
+                if let Some(kind) = call.get("type").and_then(Value::as_str)
+                    && !kind.is_empty()
+                {
+                    entry.kind = kind.to_string();
+                }
+                if let Some(func) = call.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        entry.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            reasoning_details.extend(details.iter().cloned());
+        }
+        if let Some(notes) = delta
+            .get("annotations")
+            .or_else(|| choice.pointer("/message/annotations"))
+            .and_then(Value::as_array)
+        {
+            annotations.extend(notes.iter().cloned());
+        }
+        Ok(())
+    };
+
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len().saturating_add(chunk.len()) > limit {
+        raw_bytes = raw_bytes.saturating_add(chunk.len());
+        if raw_bytes > RESPONSE_LIMIT {
             return Err("Response exceeds the local size limit.".into());
         }
-        bytes.extend_from_slice(&chunk);
+        line_buf.extend_from_slice(&chunk);
+        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+            let line = std::str::from_utf8(&line_buf[..pos])
+                .map_err(|_| "Response is not UTF-8.".to_string())?;
+            process_line(line)?;
+            line_buf.drain(..=pos);
+        }
     }
-    String::from_utf8(bytes).map_err(|_| "Response is not UTF-8.".into())
+    if !line_buf.is_empty() {
+        let line =
+            std::str::from_utf8(&line_buf).map_err(|_| "Response is not UTF-8.".to_string())?;
+        process_line(line)?;
+    }
+
+    if !key.is_empty() && content.contains(key) {
+        return Err("Provider response contained the API credential; it was discarded.".into());
+    }
+    if tool_calls.is_empty() && flushed_bytes < content.len() {
+        on_delta(&content[flushed_bytes..]);
+    }
+
+    let mut message = json!({
+        "role": "assistant",
+        "content": if content.is_empty() && !tool_calls.is_empty() {
+            Value::Null
+        } else {
+            Value::String(content)
+        }
+    });
+    if !tool_calls.is_empty() {
+        let calls: Vec<Value> = tool_calls
+            .into_iter()
+            .filter(|c| !c.name.is_empty() || !c.id.is_empty())
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "type": if c.kind.is_empty() { "function" } else { c.kind.as_str() },
+                    "function": {
+                        "name": c.name,
+                        "arguments": c.arguments,
+                    }
+                })
+            })
+            .collect();
+        if !calls.is_empty() {
+            message["tool_calls"] = Value::Array(calls);
+        }
+    }
+    if !reasoning_details.is_empty() {
+        message["reasoning_details"] = Value::Array(reasoning_details);
+    }
+    if !annotations.is_empty() {
+        message["annotations"] = Value::Array(annotations);
+    }
+    Ok(json!({
+        "choices": [{
+            "message": message,
+            "finish_reason": finish_reason,
+        }]
+    }))
+}
+
+#[derive(Default)]
+struct SseToolCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
 }
 
 pub fn request(
@@ -214,7 +408,29 @@ pub fn request(
     payload: &ChatRequest,
     cancel: Arc<AtomicBool>,
 ) -> Result<ChatReply, String> {
+    request_inner(args, payload, cancel, false, |_| {})
+}
+
+/// Like [`request`], enabling SSE token streaming and forwarding safe
+/// incremental text deltas to `on_delta`.
+pub fn request_streaming(
+    args: &Args,
+    payload: &ChatRequest,
+    cancel: Arc<AtomicBool>,
+    on_delta: impl FnMut(&str),
+) -> Result<ChatReply, String> {
+    request_inner(args, payload, cancel, true, on_delta)
+}
+
+fn request_inner(
+    args: &Args,
+    payload: &ChatRequest,
+    cancel: Arc<AtomicBool>,
+    stream: bool,
+    mut on_delta: impl FnMut(&str),
+) -> Result<ChatReply, String> {
     check_canceled(&cancel, "Request canceled.")?;
+    crate::budget_cert::validate_roles(&payload.messages)?;
     crate::engine::validate(payload)?;
     check_canceled(&cancel, "Request canceled.")?;
     let key = load_key(args)?;
@@ -241,15 +457,17 @@ pub fn request(
             .insert(0, json!({"role":"system","content":system}));
     }
     let (sources, note) = web.map(|web| (web.sources, web.note)).unwrap_or_default();
-    let body = request_body(args, messages);
+    let mut body = request_body(args, messages);
+    if stream {
+        body["stream"] = json!(true);
+    }
     bounded_json_size(&body, crate::attachments::chat_limit()?)?;
+    let endpoint = args.chat_endpoint()?;
+    let client = crate::http::client_for(&endpoint)?;
+    let timeout = Duration::from_secs(args.timeout);
     runtime()?.block_on(async {
         let work = async {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(args.timeout))
-                .connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none())
-                .build().map_err(|e| e.to_string())?;
-            let endpoint = args.chat_endpoint()?;
-            let mut request = client.post(endpoint).json(&body);
+            let mut request = client.post(&endpoint).timeout(timeout).json(&body);
             if !key.is_empty() {
                 request = request.bearer_auth(&key);
             }
@@ -257,22 +475,32 @@ pub fn request(
                 .build()
                 .map_err(|e| format!("Cannot prepare request: {e}"))?;
             check_canceled(&cancel, "Request canceled.")?;
-            let response = client.execute(request)
-                .await.map_err(|e| format!("Request failed: {e}"))?;
-            let status = response.status().as_u16();
-            let body = bounded_body(response, RESPONSE_LIMIT).await?;
-            let value = decode_response(status, &body, &key, args.interface.error_label())?;
+            let response = client
+                .execute(request)
+                .await
+                .map_err(|e| format!("Request failed: {e}"))?;
+            let value =
+                read_chat_response(response, &key, args.interface.error_label(), &mut on_delta)
+                    .await?;
             let mut content = answer_with(&value, &sources)?;
             if let Some(note) = &note {
                 content.push_str("\n\n");
                 content.push_str(note);
             }
-            Ok(ChatReply { message: Message { role: "assistant".into(), content, attachments: vec![],
-                reasoning_details: value.pointer("/choices/0/message/reasoning_details").cloned(), tool_trace: None },
-                truncated: value.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length"),
-                turn_limit: false })
+            Ok(ChatReply {
+                message: Message {
+                    role: "assistant".into(),
+                    content,
+                    attachments: vec![],
+                    reasoning_details: value.pointer("/choices/0/message/reasoning_details").cloned(),
+                    tool_trace: None,
+                },
+                truncated: value.pointer("/choices/0/finish_reason").and_then(Value::as_str)
+                    == Some("length"),
+                turn_limit: false,
+            })
         };
-        tokio::select! { biased; _ = canceled(cancel.clone()) => Err("Request canceled.".into()), result = work => result }
+        tokio::select! { biased; () = crate::http::canceled(&cancel) => Err("Request canceled.".into()), result = work => result }
     })
 }
 /// How gated actions are answered: Ask shows each one for Y or N, Auto runs
@@ -339,6 +567,10 @@ pub struct CallInfo {
 #[derive(Debug)]
 pub enum ToolEvent {
     Progress(String),
+    /// Incremental streamed text delta from the current model turn.
+    Delta(String),
+    /// Clears streamed text preview (e.g., when a turn turns out to invoke tools).
+    DeltaReset,
     /// What the model wrote beside its tool calls.
     Said(String),
     /// A call passed its checks. It may still wait for a review.
@@ -786,6 +1018,7 @@ pub fn request_with_tools(
     policy: Policy,
 ) -> Result<ChatReply, String> {
     check_canceled(&cancel, "Request canceled.")?;
+    crate::budget_cert::validate_roles(&payload.messages)?;
     crate::engine::validate(payload)?;
     let web = match args.web_search()? {
         crate::WebSearch::Pitty(provider) => Some(provider),
@@ -814,6 +1047,7 @@ pub fn request_with_tools(
     body["tool_choice"] = json!("auto");
     // We execute locally in order, even when a provider emits multiple calls.
     body["parallel_tool_calls"] = json!(false);
+    body["stream"] = json!(true);
     let limit = crate::attachments::chat_limit()?;
     bounded_json_size(&body, limit)?;
     check_canceled(&cancel, "Request canceled.")?;
@@ -821,12 +1055,8 @@ pub fn request_with_tools(
     let endpoint = args.chat_endpoint()?;
     let source = args.interface.error_label();
     let rt = runtime()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(args.timeout))
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http::client_for(&endpoint)?;
+    let timeout = Duration::from_secs(args.timeout);
     let max_turns = args.max_turns as usize;
     let mut turn = 0;
     let result = run_tool_loop(
@@ -848,20 +1078,29 @@ pub fn request_with_tools(
             };
             tell(ToolEvent::Progress(progress))?;
             let value = rt.block_on(send_tool_request(
-                &client,
+                client,
                 &endpoint,
                 &key,
                 source,
+                timeout,
                 body,
                 cancel.clone(),
+                |delta| {
+                    let clean = tools.hide(delta).into_owned();
+                    let _ = event_sender.send(ToolEvent::Delta(clean));
+                },
             ))?;
             // The final answer is the reply itself; this is what comes before.
             let message = &value["choices"][0]["message"];
+            let has_calls = message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty());
+            if has_calls {
+                tell(ToolEvent::DeltaReset)?;
+            }
             if let Some(text) = message["content"].as_str()
                 && !text.trim().is_empty()
-                && message["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty())
+                && has_calls
             {
                 tell(ToolEvent::Said(tools.hide(text).into_owned()))?;
             }
@@ -905,17 +1144,20 @@ pub fn request_with_tools(
         .map_err(|error| redacted_text(&error, &key, 8192))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_tool_request(
     client: &reqwest::Client,
     endpoint: &str,
     key: &str,
     source: &str,
+    timeout: Duration,
     body: &Value,
     cancel: Arc<AtomicBool>,
+    mut on_delta: impl FnMut(&str),
 ) -> Result<Value, String> {
     check_canceled(&cancel, "Request canceled.")?;
     let work = async {
-        let mut request = client.post(endpoint).json(body);
+        let mut request = client.post(endpoint).timeout(timeout).json(body);
         if !key.is_empty() {
             request = request.bearer_auth(key);
         }
@@ -923,15 +1165,13 @@ async fn send_tool_request(
             .send()
             .await
             .map_err(|error| format!("Request failed: {error}"))?;
-        let status = response.status().as_u16();
-        let text = bounded_body(response, RESPONSE_LIMIT).await?;
-        let value = decode_response(status, &text, key, source)?;
+        let value = read_chat_response(response, key, source, &mut on_delta).await?;
         if !key.is_empty() && contains_secret(&value, key) {
             return Err("Provider response contained the API credential; it was discarded.".into());
         }
         Ok(value)
     };
-    tokio::select! { biased; _ = canceled(cancel.clone()) => Err("Request canceled.".into()), result = work => result }
+    tokio::select! { biased; () = crate::http::canceled(&cancel) => Err("Request canceled.".into()), result = work => result }
 }
 
 fn execute_tool(
@@ -958,36 +1198,74 @@ fn execute_tool(
         .send(ToolEvent::Started(call.clone()))
         .map_err(|_| "Tool controller disconnected; request stopped.".to_string())?;
     // Read the policy at each action, so a switch made mid-task applies here.
-    let actor = if !gated {
-        None
-    } else if policy.auto() {
-        crate::audit::note("session", "auto", name, &subject, key);
-        Some("session")
+    let channel = if reviewer == "acp" {
+        crate::tool_policy_cert::Channel::Acp
     } else {
-        let detail = match approval_detail(&tools.hide(prepared.detail()), key) {
-            Ok(detail) => detail,
-            Err(error) => return complete_tool(events, id, &summary, Err(error), Vec::new(), key),
-        };
-        if !await_approval(
-            events,
-            Some(call),
-            &summary,
-            &detail,
-            Review::Action,
-            cancel,
-        )? {
-            crate::audit::note(reviewer, "declined", name, &subject, key);
+        crate::tool_policy_cert::Channel::Interactive
+    };
+    let mode = if policy.auto() {
+        crate::ToolsSetting::Auto
+    } else {
+        crate::ToolsSetting::Ask
+    };
+    let class = if !gated {
+        crate::tool_policy_cert::ToolClass::SafeRead
+    } else {
+        match &prepared {
+            Prepared::Local(tool) if tool.change().is_none() && tool.command().is_none() => {
+                crate::tool_policy_cert::ToolClass::CredentialRead
+            }
+            Prepared::Local(_) => crate::tool_policy_cert::ToolClass::MutateOrExec,
+            Prepared::Web(_) | Prepared::Organize(_) | Prepared::Server(_) => {
+                crate::tool_policy_cert::ToolClass::ExternalOrUnknown
+            }
+        }
+    };
+    let actor = match crate::tool_policy_cert::gate(channel, mode, class) {
+        crate::tool_policy_cert::Gate::Allow if !gated => None,
+        crate::tool_policy_cert::Gate::Allow => {
+            crate::audit::note("session", "auto", name, &subject, key);
+            Some("session")
+        }
+        crate::tool_policy_cert::Gate::RequireApproval => {
+            let detail = match approval_detail(&tools.hide(prepared.detail()), key) {
+                Ok(detail) => detail,
+                Err(error) => {
+                    return complete_tool(events, id, &summary, Err(error), Vec::new(), key);
+                }
+            };
+            if !await_approval(
+                events,
+                Some(call),
+                &summary,
+                &detail,
+                Review::Action,
+                cancel,
+            )? {
+                crate::audit::note(reviewer, "declined", name, &subject, key);
+                return complete_tool(
+                    events,
+                    id,
+                    &summary,
+                    Err("User declined this tool request.".into()),
+                    Vec::new(),
+                    key,
+                );
+            }
+            crate::audit::note(reviewer, "approved", name, &subject, key);
+            Some(reviewer)
+        }
+        crate::tool_policy_cert::Gate::Refuse => {
+            crate::audit::note(reviewer, "refused", name, &subject, key);
             return complete_tool(
                 events,
                 id,
                 &summary,
-                Err("User declined this tool request.".into()),
+                Err("Tool request refused by policy.".into()),
                 Vec::new(),
                 key,
             );
         }
-        crate::audit::note(reviewer, "approved", name, &subject, key);
-        Some(reviewer)
     };
     check_canceled(cancel, "Request canceled.")?;
     events
@@ -1129,10 +1407,12 @@ fn run_tool_loop(
     let mut activity = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut turns = 0;
+    let mut since_check_in = 0;
     loop {
         check_canceled(cancel, "Request canceled.")?;
         bounded_json_size(&body, limit)?;
         turns += 1;
+        since_check_in += 1;
         let value = match send(&body) {
             Ok(value) => value,
             Err(error) if !trace.is_empty() && !cancel.load(Ordering::SeqCst) => {
@@ -1216,27 +1496,39 @@ fn run_tool_loop(
                 true,
             ));
         }
-        if turns >= max_turns {
-            let mut reply = tool_stopped(
-                &format!(
-                    "Stopped after {turns} model turns, the most one request may use (/turns changes it). The remaining tool requests were not executed. Send a new message to continue."
-                ),
-                trace,
-                &activity,
-                false,
-            );
-            reply.turn_limit = true;
-            return Ok(reply);
-        }
-        if turns % CHECK_IN_TURNS == 0 && !check_in(turns)? {
-            return Ok(tool_stopped(
-                &format!(
-                    "Stopped after {turns} model turns, as you asked. The remaining tool requests were not executed. Send a new message to continue."
-                ),
-                trace,
-                &activity,
-                false,
-            ));
+        match crate::tool_policy_cert::next_turn(
+            turns,
+            max_turns,
+            false,
+            since_check_in,
+            CHECK_IN_TURNS,
+        ) {
+            crate::tool_policy_cert::TurnStep::Stop => {
+                let mut reply = tool_stopped(
+                    &format!(
+                        "Stopped after {turns} model turns, the most one request may use (/turns changes it). The remaining tool requests were not executed. Send a new message to continue."
+                    ),
+                    trace,
+                    &activity,
+                    false,
+                );
+                reply.turn_limit = true;
+                return Ok(reply);
+            }
+            crate::tool_policy_cert::TurnStep::CheckIn => {
+                if !check_in(turns)? {
+                    return Ok(tool_stopped(
+                        &format!(
+                            "Stopped after {turns} model turns, as you asked. The remaining tool requests were not executed. Send a new message to continue."
+                        ),
+                        trace,
+                        &activity,
+                        false,
+                    ));
+                }
+                since_check_in = 0;
+            }
+            crate::tool_policy_cert::TurnStep::Continue => {}
         }
         // Reserve space before any operation can change a file. The output cap
         // accounts for worst-case JSON escaping, so all results in a batch fit.
@@ -1255,20 +1547,21 @@ fn run_tool_loop(
                 ));
             }
         };
-        let output_cap = (limit
+        let per_call_room = limit
             .saturating_sub(used)
             .saturating_sub(calls.len() * 1024)
             / calls.len()
-            / 6)
-        .min(TOOL_OUTPUT_LIMIT);
-        if output_cap < 256 {
+            / 6;
+        let Some(output_cap) =
+            crate::budget_cert::output_budget(per_call_room, TOOL_OUTPUT_LIMIT, 256)
+        else {
             return Ok(tool_stopped(
                 "The conversation has no space for more tool results. New tool requests were not executed.",
                 trace,
                 &activity,
                 false,
             ));
-        }
+        };
         trace.push(assistant.clone());
         for (id, name, arguments) in calls {
             check_canceled(cancel, "Request canceled.")?;
@@ -1409,27 +1702,33 @@ fn check_canceled(cancel: &AtomicBool, message: &str) -> Result<(), String> {
 /// interface's key; the public OpenRouter catalog and local servers do not.
 pub fn models(url: &str, key: &str, cancel: Arc<AtomicBool>) -> Result<Vec<Model>, String> {
     check_canceled(&cancel, "Catalog request canceled.")?;
+    let client = crate::http::client_for(url)?;
     let url = url.to_string();
     let key = key.to_string();
     runtime()?.block_on(async {
         let work = async {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
-            let mut request = client.get(url);
+            let mut request = client.get(url).timeout(Duration::from_secs(30));
             if !key.is_empty() {
                 request = request.bearer_auth(&key);
             }
             let response = request
-                .send().await.map_err(|e| redacted_text(&e.to_string(), &key, 1024))?
-                .error_for_status().map_err(|e| redacted_text(&e.to_string(), &key, 1024))?;
+                .send()
+                .await
+                .map_err(|e| redacted_text(&e.to_string(), &key, 1024))?
+                .error_for_status()
+                .map_err(|e| redacted_text(&e.to_string(), &key, 1024))?;
             let body = bounded_body(response, 16_777_216).await?;
             #[derive(Deserialize)]
-            struct Catalog { data: Vec<Model> }
-            let mut models = serde_json::from_str::<Catalog>(&body).map_err(|e| e.to_string())?.data;
-            models.sort_by(|a,b| b.is_free().cmp(&a.is_free()).then(a.id.cmp(&b.id)));
+            struct Catalog {
+                data: Vec<Model>,
+            }
+            let mut models = serde_json::from_str::<Catalog>(&body)
+                .map_err(|e| e.to_string())?
+                .data;
+            models.sort_by(|a, b| b.is_free().cmp(&a.is_free()).then(a.id.cmp(&b.id)));
             Ok(models)
         };
-        tokio::select! { biased; _ = canceled(cancel) => Err("Catalog request canceled.".into()), result = work => result }
+        tokio::select! { biased; () = crate::http::canceled(&cancel) => Err("Catalog request canceled.".into()), result = work => result }
     })
 }
 
@@ -1678,8 +1977,10 @@ mod tests {
                     &format!("http://{address}/fixture"),
                     "not-a-real-credential",
                     "OpenRouter",
+                    Duration::from_secs(3),
                     body,
                     cancel.clone(),
+                    |_| {},
                 ))
             },
             |name, _| {
@@ -2379,5 +2680,109 @@ mod tests {
             json!([{"role":"user","content":[{"type":"file","file":{"filename":"example.pdf","file_data":"data:application/pdf;base64,ZXhhbXBsZQ=="}}]}]),
         );
         assert_eq!(body["plugins"][1]["pdf"]["engine"], "native");
+    }
+    #[test]
+    fn sse_stream_assembles_text_tool_calls_and_guards_split_secrets() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_wire(wire: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf);
+                let _ = socket.write_all(wire.as_bytes());
+            });
+            format!("http://{address}/v1/chat/completions")
+        }
+
+        // 1. Streamed text deltas arrive incrementally and assemble cleanly.
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let url = serve_wire(sse);
+        let mut streamed = String::new();
+        let value = runtime()
+            .unwrap()
+            .block_on(async {
+                let resp = crate::http::no_proxy_client()
+                    .unwrap()
+                    .post(&url)
+                    .send()
+                    .await
+                    .unwrap();
+                read_chat_response(resp, "", "Test", |d| streamed.push_str(d)).await
+            })
+            .unwrap();
+        assert_eq!(streamed, "Hello world!");
+        assert_eq!(value["choices"][0]["message"]["content"], "Hello world!");
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+
+        // 2. Secret split across two SSE chunks is never emitted via on_delta.
+        let poisoned = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"safe sk-secret-\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"token-1234\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let url = serve_wire(poisoned);
+        let mut emitted = String::new();
+        let err = runtime()
+            .unwrap()
+            .block_on(async {
+                let resp = crate::http::no_proxy_client()
+                    .unwrap()
+                    .post(&url)
+                    .send()
+                    .await
+                    .unwrap();
+                read_chat_response(resp, "sk-secret-token-1234", "Test", |d| {
+                    emitted.push_str(d)
+                })
+                .await
+            })
+            .unwrap_err();
+        assert!(err.contains("API credential"), "{err}");
+        assert!(!emitted.contains("sk-secret"), "{emitted:?}");
+
+        // 3. Streamed tool call fragments assemble into canonical tool_calls.
+        let tool_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let url = serve_wire(tool_sse);
+        let value = runtime()
+            .unwrap()
+            .block_on(async {
+                let resp = crate::http::no_proxy_client()
+                    .unwrap()
+                    .post(&url)
+                    .send()
+                    .await
+                    .unwrap();
+                read_chat_response(resp, "", "Test", |_| {}).await
+            })
+            .unwrap();
+        assert_eq!(
+            value["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(
+            value["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            value["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"a.txt"}"#
+        );
     }
 }

@@ -1018,20 +1018,20 @@ impl LocalTools {
                 } else if crlf > 0 {
                     out.push_str("[Mixed CRLF and LF line endings, shown without \\r.]\n");
                 }
-                for (number, line) in value
-                    .content
-                    .lines()
-                    .enumerate()
-                    .skip(start - 1)
-                    .take(lines)
-                {
+                let mut iter = value.content.lines().enumerate().skip(start - 1).peekable();
+                let mut taken = 0usize;
+                while taken < lines {
+                    let Some((number, line)) = iter.next() else {
+                        break;
+                    };
                     check_cancel(&cancel)?;
                     out.push_str(&format!("{:>5} {line}\n", number + 1));
+                    taken += 1;
                     if out.len() > MAX_OUTPUT {
                         break;
                     }
                 }
-                if value.content.lines().count() > start.saturating_sub(1) + lines {
+                if iter.peek().is_some() {
                     out.push_str("[More lines available; use start_line.]\n");
                 }
                 out
@@ -1044,12 +1044,14 @@ impl LocalTools {
                 limit,
             } => {
                 let directory = self.directory(&location, location.parts.len())?;
+                let ascii_query = query.is_ascii();
                 let mut search = Search {
                     query: if sensitive {
                         query
                     } else {
                         query.to_lowercase()
                     },
+                    ascii_query,
                     sensitive,
                     recursive,
                     limit,
@@ -1213,6 +1215,7 @@ impl LocalTools {
 
 struct Search<'a> {
     query: String,
+    ascii_query: bool,
     sensitive: bool,
     recursive: bool,
     limit: usize,
@@ -1222,6 +1225,59 @@ struct Search<'a> {
     skipped: usize,
     out: String,
     cancel: &'a AtomicBool,
+}
+/// Zero-allocation ASCII case-insensitive substring check (`needle` is lowercase ASCII).
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ned = needle.as_bytes();
+    if ned.is_empty() {
+        return true;
+    }
+    if hay.len() < ned.len() {
+        return false;
+    }
+    let first = ned[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = hay.len() - ned.len();
+    for i in 0..=limit {
+        let b = hay[i];
+        if (b == first || b == first_upper) && hay[i..i + ned.len()].eq_ignore_ascii_case(ned) {
+            return true;
+        }
+    }
+    false
+}
+/// Fast text read for search: probes the first 8 KiB for NUL bytes so large
+/// binary files are skipped immediately without reading up to 1 MiB.
+fn read_searchable_text(parent: &File, name: &std::ffi::OsStr, path: &Path) -> ToolResult<String> {
+    let mut file = opened(parent, name, FLAGS.3, path)?;
+    let meta = file.metadata().map_err(|e| error(path, e))?;
+    if !meta.is_file() {
+        return Err(error(path, "Only regular files are accepted."));
+    }
+    if meta.len() > MAX_READ as u64 {
+        return Err(error(path, "File exceeds the 1 MiB local read limit."));
+    }
+    let mut probe = [0u8; 8192];
+    let n = file.read(&mut probe).map_err(|e| error(path, e))?;
+    if probe[..n].contains(&0) {
+        return Err(error(path, "Binary files are not accepted by text tools."));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).max(n));
+    bytes.extend_from_slice(&probe[..n]);
+    if n == probe.len() {
+        (&mut file)
+            .take((MAX_READ + 1 - n) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| error(path, e))?;
+        if bytes.len() > MAX_READ {
+            return Err(error(path, "File grew beyond the 1 MiB read limit."));
+        }
+        if bytes[n..].contains(&0) {
+            return Err(error(path, "Binary files are not accepted by text tools."));
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| error(path, "File is not UTF-8 text."))
 }
 impl Search<'_> {
     fn visit(&mut self, directory: &File, path: &Path, depth: usize) -> ToolResult<()> {
@@ -1272,19 +1328,21 @@ impl Search<'_> {
                     }
                 }
             } else if metadata.st_mode & libc::S_IFMT == libc::S_IFREG {
-                match snapshot(directory, &name, &child) {
-                    Ok(file) => {
-                        self.read_bytes = self.read_bytes.saturating_add(file.content.len());
+                match read_searchable_text(directory, &name, &child) {
+                    Ok(content) => {
+                        self.read_bytes = self.read_bytes.saturating_add(content.len());
                         if self.read_bytes > 16 * 1024 * 1024 {
                             break;
                         }
-                        for (index, line) in file.content.lines().enumerate() {
+                        for (index, line) in content.lines().enumerate() {
                             check_cancel(self.cancel)?;
                             if self.matches >= self.limit || self.out.len() >= MAX_OUTPUT {
                                 break;
                             }
                             let found = if self.sensitive {
                                 line.contains(&self.query)
+                            } else if self.ascii_query {
+                                contains_ascii_ci(line, &self.query)
                             } else {
                                 line.to_lowercase().contains(&self.query)
                             };
@@ -1455,6 +1513,7 @@ fn execute_command(
     let stderr = capture(child.stderr.take().unwrap(), stop.clone(), overflow.clone());
     let started = Instant::now();
     let mut reason = None;
+    let mut poll_ms = 2u64;
     loop {
         if cancel.load(Ordering::Acquire) {
             reason = Some("Command canceled");
@@ -1492,10 +1551,14 @@ fn execute_command(
         if unsafe { info.si_pid() } != 0 {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(20);
     }
     signal_group(child.id(), libc::SIGTERM);
-    thread::sleep(Duration::from_millis(80));
+    if reason.is_some() {
+        // Give canceled or timed-out commands brief SIGTERM grace before SIGKILL.
+        thread::sleep(Duration::from_millis(80));
+    }
     signal_group(child.id(), libc::SIGKILL);
     // Do not signal this group after wait() releases the leader's PID.
     running.group_reserved = false;

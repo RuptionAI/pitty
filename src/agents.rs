@@ -4,11 +4,7 @@ use crate::{Args, chat};
 use pitty_core::{ChatReply, ChatRequest, Message};
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
@@ -213,7 +209,7 @@ impl Manager {
             .iter()
             .find(|worker| worker.id == id)
             .ok_or("This agent has already finished.")?;
-        worker.cancel.store(true, Ordering::SeqCst);
+        crate::http::cancel(&worker.cancel);
         job.state = JobState::Canceled;
         job.finished = Some(job.started.elapsed());
         Ok(())
@@ -221,7 +217,7 @@ impl Manager {
 
     pub fn cancel_all(&mut self) {
         for worker in &self.workers {
-            worker.cancel.store(true, Ordering::SeqCst);
+            crate::http::cancel(&worker.cancel);
             if let Some(job) = self.jobs.iter_mut().find(|job| job.id == worker.id)
                 && job.state == JobState::Running
             {
@@ -307,6 +303,7 @@ fn within_context_limit(payload: &ChatRequest, limit: usize) -> Result<(), Strin
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::sync::atomic::Ordering;
     fn args() -> Args {
         Args::try_parse_from(["pitty", "--max-tokens", "123"]).unwrap()
     }

@@ -275,6 +275,19 @@ impl App {
                         self.status = format!("{source} · {} · Ctrl+C stops", clean(&summary));
                     }
                 }
+                ToolEvent::Delta(piece) => {
+                    if !cancel.load(Ordering::SeqCst)
+                        && source == "Pitty"
+                        && self.chats[self.active].id == chat_id
+                    {
+                        self.streaming_reply.push_str(&piece);
+                    }
+                }
+                ToolEvent::DeltaReset => {
+                    if source == "Pitty" && self.chats[self.active].id == chat_id {
+                        self.streaming_reply.clear();
+                    }
+                }
                 // Shown in the status until the next step, as progress is.
                 ToolEvent::Said(text) => {
                     if !cancel.load(Ordering::SeqCst) {

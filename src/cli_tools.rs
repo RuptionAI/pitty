@@ -103,7 +103,7 @@ fn receive_result(
     let mut announced_cancel = false;
     loop {
         if interrupted() {
-            cancel.store(true, Ordering::SeqCst);
+            crate::http::cancel(cancel);
         }
         if cancel.load(Ordering::SeqCst) && !announced_cancel {
             if show_progress {
@@ -114,7 +114,7 @@ fn receive_result(
         match result.try_recv() {
             Ok(reply) => return reply,
             Err(TryRecvError::Disconnected) => {
-                cancel.store(true, Ordering::SeqCst);
+                crate::http::cancel(cancel);
                 return Err("Request worker stopped unexpectedly.".into());
             }
             Err(TryRecvError::Empty) => {}
@@ -152,7 +152,12 @@ fn receive_result(
                     diagnostic(&pitty_ui::sanitize(&text));
                 }
             }
-            Ok(chat::ToolEvent::Started(_) | chat::ToolEvent::Running(_)) => {}
+            Ok(
+                chat::ToolEvent::Started(_)
+                | chat::ToolEvent::Running(_)
+                | chat::ToolEvent::Delta(_)
+                | chat::ToolEvent::DeltaReset,
+            ) => {}
             Ok(chat::ToolEvent::Completed {
                 summary, output, ..
             }) => {

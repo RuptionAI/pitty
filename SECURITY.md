@@ -84,6 +84,10 @@ conversation.
   `.sha256` files offered for download, and the steps in this repository that
   produce them: `tools/build`, `tools/release`, and the Release packages
   workflow.
+- **LeanRust-certified decision kernels.** Pure fail-closed rules in
+  `src/audit_cert.rs`, `src/organize_cert.rs`, `src/tool_policy_cert.rs`,
+  `src/web_cert.rs`, and `src/budget_cert.rs` are formally verified in Lean 4
+  with `leanrust prove` (`0 sorry`, standard axioms only).
 
 ## Not vulnerabilities
 

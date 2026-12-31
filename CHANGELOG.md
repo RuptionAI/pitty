@@ -36,8 +36,18 @@ All notable changes to Pitty are recorded here. The format is based on
   from the same cleared environment as commands, and each call waits for a
   review in Ask mode.
 - `pitty --login` opens only the masked key field, saves the key, and exits.
-- `src/organize_cert.rs` marks the rules for what may reach Organize without a
-  review, and when a request may be sent again, for the LeanRust prover.
+- Incremental SSE token streaming (`text/event-stream`) in terminal chat and
+  `--acp`, with chunk-boundary API key holdback protection, streamed tool-call
+  assembly, and transparent fallback when an endpoint returns non-streaming
+  JSON.
+- Hottub Mesh OpenAI gateway discovery in `/local` and `pitty --local`
+  (`http://127.0.0.1:47841/v1`, or `HOTTUB_MESH_URL`).
+- Expanded LeanRust formal verification kernels (17 kernels, 51 theorems in
+  Lean 4.35.0): `src/organize_cert.rs`, `src/tool_policy_cert.rs` (fail-closed
+  tool approval matrix, ACP verdict parsing, and turn budgets),
+  `src/web_cert.rs` (SSRF IPv4/IPv6 public-range classification and redirect
+  cap), and `src/budget_cert.rs` (attachment/chat MiB bounds, page clamping,
+  conversation alternation, and tool output budgets).
 
 ### Changed
 
@@ -46,6 +56,22 @@ All notable changes to Pitty are recorded here. The format is based on
 - `--json` replies include `turn_limit` when a request used all of its model
   turns.
 - The decision log has a fourth actor, `acp`, for answers a host gave.
+- Reused a single shared Tokio runtime, pooled `reqwest::Client` instances
+  (with automatic proxy bypass for loopback addresses), and event-driven
+  cancellation across chat, Organize, web tools, local discovery, and one-shot
+  mode; dropped the redundant `reqwest/blocking` feature.
+- Eliminated per-cell `String` allocations in `pitty-ui::Frame`, reused the
+  ANSI output buffer, switched raw terminal mode to native POSIX `termios`
+  (with `stty` fallback), fixed quadratic width scans in `wrap_words`, and
+  switched transcript rendering to incremental per-message caching.
+- Switched chat history startup to lazy `.index.json` metadata indexing so
+  large attachment-heavy histories open immediately and hydrate on `/open`.
+- Cached `wasmi::Linker` alongside the compiled Wasm module in `src/engine.rs`,
+  added zero-allocation ASCII case-insensitive matching and early binary
+  probing in `search_files`, made `read_file` single-pass, and removed the
+  unconditional 80 ms sleep after clean command exits.
+- Split `src/web.rs` (`src/web/{html.rs, ssrf.rs}`) and `src/tui.rs`
+  (`src/tui/{commands.rs, peer_view.rs}`) into focused submodules.
 - pitty.tech has a page about Organize, a fourth request in the home page demo,
   editor setup on the MCP page, and a new icon that stays readable at tab size,
   with a `/favicon.ico` for tools that ask for one.

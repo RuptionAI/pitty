@@ -1,0 +1,22 @@
+# Secrets and local configuration (never sync to remote build nodes)
+.env
+.env.*
+!.env.example
+API_USAGE.md
+.cargo/config.toml
+
+# Build outputs and local release archives
+target/
+site/target/
+website/downloads/
+dist/
+pitty-arm64-*
+
+# Non-compile media and agent worktrees
+docs/media/
+.claude/
+.DS_Store
+*.mp4
+*.mov
+*.wav
+*.htdb

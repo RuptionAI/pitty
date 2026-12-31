@@ -6,12 +6,9 @@
 //! Every probe goes to this computer only, never through a proxy, and a probe
 //! that does not answer quickly is skipped.
 use serde_json::Value;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// Default addresses of common local model servers, in display order.
@@ -23,6 +20,7 @@ pub const SERVERS: &[(&str, &str)] = &[
     ("Jan", "http://127.0.0.1:1337/v1"),
     ("GPT4All", "http://127.0.0.1:4891/v1"),
     ("Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
+    ("Hottub Mesh", "http://127.0.0.1:47841/v1"),
 ];
 
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -37,17 +35,57 @@ pub struct Server {
 }
 
 /// Where to look: the defaults, with `OLLAMA_HOST` replacing Ollama's address.
+#[cfg(test)]
 pub fn candidates(ollama_host: Option<&str>) -> Vec<(String, String)> {
+    candidates_with(ollama_host, None)
+}
+
+/// Where to look: the defaults, with `OLLAMA_HOST` overriding Ollama and
+/// `HOTTUB_MESH_URL` overriding Hottub Mesh's unified OpenAI gateway.
+pub fn candidates_with(ollama_host: Option<&str>, mesh_url: Option<&str>) -> Vec<(String, String)> {
     SERVERS
         .iter()
         .map(|(name, url)| {
-            let url = match ollama_host.and_then(ollama_base) {
-                Some(host) if *name == "Ollama" => host,
+            let url = match (
+                *name,
+                ollama_host.and_then(ollama_base),
+                mesh_url.and_then(mesh_base),
+            ) {
+                ("Ollama", Some(host), _) => host,
+                ("Hottub Mesh", _, Some(mesh)) => mesh,
                 _ => (*url).to_string(),
             };
             ((*name).to_string(), url)
         })
         .collect()
+}
+
+/// Normalize `HOTTUB_MESH_URL` (`http(s)://host[:port][/v1]`) into a `/v1` base.
+fn mesh_base(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('/');
+    if value.is_empty() || value.len() > 2000 {
+        return None;
+    }
+    let (scheme, rest) = match value.split_once("://") {
+        Some((scheme @ ("http" | "https"), rest)) => (scheme, rest),
+        Some(_) => return None,
+        None => ("http", value),
+    };
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|c| matches!(c, '@' | '?' | '#' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let rest = rest
+        .strip_suffix("/v1")
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}/v1"))
 }
 
 /// `OLLAMA_HOST` accepts `host`, `host:port`, or `http://host:port`. A server
@@ -134,26 +172,18 @@ async fn probe(client: &reqwest::Client, base: &str) -> Option<Vec<String>> {
 /// Ask every candidate at once and keep the ones that answer, in list order.
 pub fn detect(cancel: &Arc<AtomicBool>) -> Vec<Server> {
     let ollama = std::env::var("OLLAMA_HOST").ok();
-    detect_at(&candidates(ollama.as_deref()), cancel)
+    let mesh = std::env::var("HOTTUB_MESH_URL").ok();
+    detect_at(&candidates_with(ollama.as_deref(), mesh.as_deref()), cancel)
 }
 
 fn detect_at(candidates: &[(String, String)], cancel: &Arc<AtomicBool>) -> Vec<Server> {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(runtime) = crate::http::runtime() else {
+        return Vec::new();
+    };
+    let Ok(client) = crate::http::local_probe_client() else {
         return Vec::new();
     };
     runtime.block_on(async {
-        let Ok(client) = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(500))
-            .timeout(Duration::from_millis(2500))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-        else {
-            return Vec::new();
-        };
         let mut probes = tokio::task::JoinSet::new();
         for (index, (name, base)) in candidates.iter().cloned().enumerate() {
             let client = client.clone();
@@ -169,6 +199,11 @@ fn detect_at(candidates: &[(String, String)], cancel: &Arc<AtomicBool>) -> Vec<S
                 return Vec::new();
             }
             tokio::select! {
+                biased;
+                () = crate::http::canceled(cancel) => {
+                    probes.abort_all();
+                    return Vec::new();
+                }
                 next = probes.join_next() => match next {
                     Some(Ok((index, name, base_url, Some(models)))) => {
                         found.push((index, Server { name, base_url, models }));
@@ -176,7 +211,6 @@ fn detect_at(candidates: &[(String, String)], cancel: &Arc<AtomicBool>) -> Vec<S
                     Some(_) => {}
                     None => break,
                 },
-                _ = tokio::time::sleep(Duration::from_millis(40)) => {}
             }
         }
         found.sort_by_key(|(index, _)| *index);
@@ -239,6 +273,19 @@ mod tests {
             ollama_base("[::1]:8888").as_deref(),
             Some("http://[::1]:8888/v1")
         );
+        let mesh = candidates_with(None, Some("http://192.168.1.20:47841"));
+        assert_eq!(
+            mesh.last().unwrap(),
+            &(
+                "Hottub Mesh".to_string(),
+                "http://192.168.1.20:47841/v1".to_string()
+            )
+        );
+        assert_eq!(
+            mesh_base("http://192.168.1.20:47841/v1/").as_deref(),
+            Some("http://192.168.1.20:47841/v1")
+        );
+        assert_eq!(mesh_base("user:pass@192.168.1.20:47841"), None);
         for bad in [
             "",
             "ftp://host",

@@ -1,5 +1,4 @@
 use clap::{Parser, ValueEnum};
-use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -15,6 +14,7 @@ mod agents;
 mod attachments;
 mod audit;
 mod audit_cert;
+mod budget_cert;
 mod chat;
 mod cli_tools;
 mod engine;
@@ -22,6 +22,7 @@ mod engine;
 mod fixture;
 mod folders;
 mod history;
+mod http;
 mod interface;
 mod local;
 mod local_tools;
@@ -34,9 +35,12 @@ mod peer;
 mod profile;
 mod signals;
 mod stdio;
+mod tool_policy_cert;
 mod transcript;
 mod tui;
 mod web;
+#[allow(clippy::manual_range_contains)]
+mod web_cert;
 use interface::InterfaceKind;
 use pitty_core::MODEL;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
@@ -468,7 +472,7 @@ fn print_work(args: &Args) -> Result<(), String> {
     }
 }
 
-pub(crate) const NO_LOCAL_SERVER: &str = "No model server answered on this computer. Start one, for example `ollama serve` and `ollama pull llama3.2`, or the local server in LM Studio, then try again. Pitty looks for Ollama (port 11434, or OLLAMA_HOST), LM Studio (1234), llama.cpp (8080), vLLM (8000), Jan (1337), GPT4All (4891), and Docker Model Runner (12434). For another address, use --interface compatible --base-url URL.";
+pub(crate) const NO_LOCAL_SERVER: &str = "No model server answered on this computer. Start one, for example `ollama serve` and `ollama pull llama3.2`, LM Studio, or Hottub Mesh, then try again. Pitty looks for Ollama (port 11434, or OLLAMA_HOST), LM Studio (1234), llama.cpp (8080), vLLM (8000), Jan (1337), GPT4All (4891), Docker Model Runner (12434), and Hottub Mesh (47841, or HOTTUB_MESH_URL). For another address, use --interface compatible --base-url URL.";
 
 /// `--local`: the server on this computer that serves the requested model, or
 /// the first one that serves any model.
@@ -617,13 +621,6 @@ fn run(args: Args) -> Result<(), String> {
             .map_err(|e| format!("Cannot write response: {e}"));
     }
     let key = load_key(&args)?;
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(args.timeout))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("pitty/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("Cannot initialize HTTP client: {e}"))?;
     if io::stderr().is_terminal() {
         eprintln!(
             "Asking {} on {} (web {})…",
@@ -633,19 +630,29 @@ fn run(args: Args) -> Result<(), String> {
         );
     }
     let endpoint = args.chat_endpoint()?;
-    let mut request = client.post(endpoint).json(&request_body(&args, &prompt));
-    if !key.is_empty() {
-        request = request.bearer_auth(&key);
-    }
-    let response = request.send().map_err(|e| format!("Request failed: {e}"))?;
-    let status = response.status().as_u16();
-    if response
-        .content_length()
-        .is_some_and(|len| len > RESPONSE_LIMIT as u64)
-    {
-        return Err("Response exceeds the 8 MiB limit.".into());
-    }
-    let body = limited_text(response, RESPONSE_LIMIT, "Response")?;
+    let client =
+        http::client_for(&endpoint).map_err(|e| format!("Cannot initialize HTTP client: {e}"))?;
+    let payload = request_body(&args, &prompt);
+    let timeout = Duration::from_secs(args.timeout);
+    let (status, body) = http::runtime()?.block_on(async {
+        let mut request = client.post(&endpoint).timeout(timeout).json(&payload);
+        if !key.is_empty() {
+            request = request.bearer_auth(&key);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = response.status().as_u16();
+        let body = http::read_limited_text(
+            response,
+            RESPONSE_LIMIT,
+            "Response exceeds the 8 MiB limit.",
+            "Response is not UTF-8.",
+        )
+        .await?;
+        Ok::<_, String>((status, body))
+    })?;
     let value = decode_response(status, &body, &key, args.interface.error_label())?;
     let output = if args.json {
         serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
@@ -959,5 +966,12 @@ mod tests {
         .unwrap();
         assert_eq!(answer(&value).unwrap(), "Hello");
         assert!(answer(&json!({"choices":[{"message":{"content":null}}]})).is_err());
+    }
+    #[test]
+    fn zero_dep_termios_matches_libc_abi() {
+        if let Some((size, align)) = pitty_ui::termios_abi() {
+            assert_eq!(size, std::mem::size_of::<libc::termios>());
+            assert_eq!(align, std::mem::align_of::<libc::termios>());
+        }
     }
 }

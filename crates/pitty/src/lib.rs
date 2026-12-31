@@ -1,5 +1,6 @@
 //! Pitty: a terminal renderer, editor, and input decoder with no dependencies.
 use std::{
+    fmt::Write as _,
     fs::File,
     io::{self, Read, Write},
     process::{Command, Stdio},
@@ -62,7 +63,7 @@ pub fn sanitize_copy(text: &str) -> String {
     sanitize_inner(text, true)
 }
 fn sanitize_inner(text: &str, preserve_tabs: bool) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
@@ -187,19 +188,29 @@ pub fn wrap_words(text: &str, columns: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for source in sanitize(text).split('\n') {
         let mut line = String::new();
+        let mut line_width = 0usize;
         for word in source.split_whitespace() {
-            if !line.is_empty() && width(&line) + 1 + width(word) > columns {
+            let word_width = width(word);
+            if line_width > 0 && line_width + 1 + word_width > columns {
                 lines.push(std::mem::take(&mut line));
+                line_width = 0;
             }
-            if !line.is_empty() {
+            if line_width > 0 {
                 line.push(' ');
+                line_width += 1;
             }
-            let pieces = wrap(word, columns);
-            for (i, piece) in pieces.iter().enumerate() {
-                if i > 0 {
-                    lines.push(std::mem::take(&mut line));
+            if word_width <= columns {
+                line.push_str(word);
+                line_width += word_width;
+            } else {
+                let pieces = wrap(word, columns);
+                for (i, piece) in pieces.iter().enumerate() {
+                    if i > 0 {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    line.push_str(piece);
                 }
-                line.push_str(piece);
+                line_width = width(&line);
             }
         }
         lines.push(line);
@@ -216,25 +227,76 @@ impl Style {
     pub const fn new(fg: Option<(u8, u8, u8)>, bg: Option<(u8, u8, u8)>, bold: bool) -> Self {
         Self { fg, bg, bold }
     }
-    fn ansi(self) -> String {
-        let mut out = "\x1b[0m".to_string();
+    fn write_ansi(self, out: &mut String) {
+        out.push_str("\x1b[0m");
         if let Some((r, g, b)) = self.fg {
-            out += &format!("\x1b[38;2;{r};{g};{b}m");
+            let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
         }
         if let Some((r, g, b)) = self.bg {
-            out += &format!("\x1b[48;2;{r};{g};{b}m");
+            let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
         }
         if self.bold {
-            out += "\x1b[1m";
+            out.push_str("\x1b[1m");
         }
-        out
     }
 }
+/// Inline cell storage avoids heap allocation for ordinary glyphs; only
+/// combining sequences allocate an overflow tail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Cell {
-    text: String,
+    ch: char,
+    extra: Option<Box<str>>,
     style: Style,
     continuation: bool,
+}
+impl Cell {
+    const fn blank(style: Style) -> Self {
+        Self {
+            ch: ' ',
+            extra: None,
+            style,
+            continuation: false,
+        }
+    }
+    const fn glyph(ch: char, style: Style) -> Self {
+        Self {
+            ch,
+            extra: None,
+            style,
+            continuation: false,
+        }
+    }
+    const fn continuation(style: Style) -> Self {
+        Self {
+            ch: '\0',
+            extra: None,
+            style,
+            continuation: true,
+        }
+    }
+    fn push_combining(&mut self, c: char) {
+        match &mut self.extra {
+            Some(existing) => {
+                let mut combined = String::with_capacity(existing.len() + c.len_utf8());
+                combined.push_str(existing);
+                combined.push(c);
+                *existing = combined.into_boxed_str();
+            }
+            None => {
+                let mut buf = [0u8; 4];
+                self.extra = Some(c.encode_utf8(&mut buf).into());
+            }
+        }
+    }
+    fn write_to(&self, out: &mut String) {
+        if self.continuation {
+            return;
+        }
+        out.push(self.ch);
+        if let Some(extra) = &self.extra {
+            out.push_str(extra);
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -248,14 +310,7 @@ impl Frame {
         Self {
             width,
             height,
-            cells: vec![
-                Cell {
-                    text: " ".into(),
-                    style,
-                    continuation: false
-                };
-                width * height
-            ],
+            cells: vec![Cell::blank(style); width * height],
             cursor: None,
         }
     }
@@ -265,44 +320,36 @@ impl Frame {
         }
         let mut x = x;
         let end = (x + max_width).min(self.width);
+        let row = y * self.width;
         for c in sanitize(text).chars().take_while(|c| *c != '\n') {
             let w = char_width(c);
             if w == 0 {
                 if x > 0 && x <= self.width {
                     let mut prev = x - 1;
-                    if self.cells[y * self.width + prev].continuation && prev > 0 {
+                    if self.cells[row + prev].continuation && prev > 0 {
                         prev -= 1;
                     }
-                    self.cells[y * self.width + prev].text.push(c);
+                    self.cells[row + prev].push_combining(c);
                 }
                 continue;
             }
             if x + w > end {
                 break;
             }
-            self.cells[y * self.width + x] = Cell {
-                text: c.to_string(),
-                style,
-                continuation: false,
-            };
+            self.cells[row + x] = Cell::glyph(c, style);
             if w == 2 {
-                self.cells[y * self.width + x + 1] = Cell {
-                    text: String::new(),
-                    style,
-                    continuation: true,
-                };
+                self.cells[row + x + 1] = Cell::continuation(style);
             }
             x += w;
         }
     }
     pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, style: Style) {
+        let blank = Cell::blank(style);
+        let col_end = (x + w).min(self.width);
         for row in y..(y + h).min(self.height) {
-            for col in x..(x + w).min(self.width) {
-                self.cells[row * self.width + col] = Cell {
-                    text: " ".into(),
-                    style,
-                    continuation: false,
-                };
+            let base = row * self.width;
+            for col in x..col_end {
+                self.cells[base + col] = blank.clone();
             }
         }
     }
@@ -326,14 +373,14 @@ impl Frame {
     /// Extract a half-open range of terminal cells without splitting wide glyphs
     /// or losing their combining marks. Blank cells are preserved.
     pub fn text_range(&self, y: usize, start: usize, end: usize) -> String {
-        self.cell_range(y, start, end)
-            .map_or_else(String::new, |(start, end)| {
-                self.cells[start..end]
-                    .iter()
-                    .filter(|cell| !cell.continuation)
-                    .map(|cell| cell.text.as_str())
-                    .collect()
-            })
+        let Some((start, end)) = self.cell_range(y, start, end) else {
+            return String::new();
+        };
+        let mut out = String::with_capacity(end - start);
+        for cell in &self.cells[start..end] {
+            cell.write_to(&mut out);
+        }
+        out
     }
     /// Apply a selection style to the same complete glyphs returned by text_range.
     pub fn highlight_range(&mut self, y: usize, start: usize, end: usize, style: Style) {
@@ -344,17 +391,15 @@ impl Frame {
         }
     }
     pub fn plain_text(&self) -> String {
-        self.cells
-            .chunks(self.width.max(1))
-            .map(|row| {
-                row.iter()
-                    .map(|c| c.text.as_str())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut lines = Vec::with_capacity(self.height);
+        for row in self.cells.chunks(self.width.max(1)) {
+            let mut line = String::with_capacity(self.width);
+            for cell in row {
+                cell.write_to(&mut line);
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
     }
 }
 
@@ -921,12 +966,146 @@ fn terminal_size(_: &File) -> Option<(usize, usize)> {
     None
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawTermios {
+    c_iflag: u64,
+    c_oflag: u64,
+    c_cflag: u64,
+    c_lflag: u64,
+    c_cc: [u8; 20],
+    c_ispeed: u64,
+    c_ospeed: u64,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawTermios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 32],
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[doc(hidden)]
+pub const fn termios_abi() -> Option<(usize, usize)> {
+    Some((
+        std::mem::size_of::<RawTermios>(),
+        std::mem::align_of::<RawTermios>(),
+    ))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+#[doc(hidden)]
+pub const fn termios_abi() -> Option<(usize, usize)> {
+    None
+}
+
+#[derive(Clone)]
+enum SavedMode {
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    Termios(RawTermios),
+    Stty(String),
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn enter_raw_native(tty: &File) -> io::Result<SavedMode> {
+    use std::os::fd::AsRawFd;
+    const TCSANOW: std::ffi::c_int = 0;
+    unsafe extern "C" {
+        fn tcgetattr(fd: std::ffi::c_int, termios_p: *mut RawTermios) -> std::ffi::c_int;
+        fn tcsetattr(
+            fd: std::ffi::c_int,
+            actions: std::ffi::c_int,
+            termios_p: *const RawTermios,
+        ) -> std::ffi::c_int;
+        fn cfmakeraw(termios_p: *mut RawTermios);
+    }
+    let fd = tty.as_raw_fd();
+    let mut saved: RawTermios = unsafe { std::mem::zeroed() };
+    if unsafe { tcgetattr(fd, &mut saved) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut raw = saved;
+    unsafe {
+        cfmakeraw(&mut raw);
+    }
+    if unsafe { tcsetattr(fd, TCSANOW, &raw) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(SavedMode::Termios(saved))
+}
+
+fn enter_raw(tty: &File) -> io::Result<SavedMode> {
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Ok(mode) = enter_raw_native(tty) {
+        return Ok(mode);
+    }
+    let saved = Command::new("stty")
+        .arg("-g")
+        .stdin(Stdio::from(tty.try_clone()?))
+        .output()?;
+    if !saved.status.success() {
+        return Err(io::Error::other("Cannot read terminal settings"));
+    }
+    let saved = String::from_utf8_lossy(&saved.stdout).trim().to_string();
+    let status = Command::new("stty")
+        .args(["raw", "-echo"])
+        .stdin(Stdio::from(tty.try_clone()?))
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("Cannot enter terminal input mode"));
+    }
+    Ok(SavedMode::Stty(saved))
+}
+
 pub struct Terminal {
-    saved: String,
+    saved: SavedMode,
     tty: File,
     rx: Receiver<Vec<u8>>,
     decoder: Decoder,
     previous: Option<Frame>,
+    out_buf: String,
     size: (usize, usize),
     sized: Instant,
     mouse: bool,
@@ -935,21 +1114,7 @@ pub struct Terminal {
 impl Terminal {
     pub fn open() -> io::Result<Self> {
         let tty = File::open("/dev/tty")?;
-        let saved = Command::new("stty")
-            .arg("-g")
-            .stdin(Stdio::from(tty.try_clone()?))
-            .output()?;
-        if !saved.status.success() {
-            return Err(io::Error::other("Cannot read terminal settings"));
-        }
-        let saved = String::from_utf8_lossy(&saved.stdout).trim().to_string();
-        let status = Command::new("stty")
-            .args(["raw", "-echo"])
-            .stdin(Stdio::from(tty.try_clone()?))
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other("Cannot enter terminal input mode"));
-        }
+        let saved = enter_raw(&tty)?;
         let (tx, rx) = mpsc::sync_channel(16);
         std::thread::spawn(move || {
             let mut input = io::stdin().lock();
@@ -973,6 +1138,7 @@ impl Terminal {
             rx,
             decoder: Decoder::default(),
             previous: None,
+            out_buf: String::with_capacity(16 * 1024),
             size: (100, 30),
             sized: Instant::now() - Duration::from_secs(2),
             mouse: false,
@@ -1090,9 +1256,9 @@ impl Terminal {
             .previous
             .as_ref()
             .is_some_and(|p| p.width == frame.width && p.height == frame.height);
-        let mut out = String::new();
+        self.out_buf.clear();
         if !same_size {
-            out.push_str("\x1b[r\x1b[?6l\x1b[2J\x1b[H");
+            self.out_buf.push_str("\x1b[r\x1b[?6l\x1b[2J\x1b[H");
         }
         for y in 0..frame.height {
             let row = &frame.cells[y * frame.width..(y + 1) * frame.width];
@@ -1102,32 +1268,32 @@ impl Terminal {
             {
                 continue;
             }
-            out += &format!("\x1b[{};1H", y + 1);
+            let _ = write!(self.out_buf, "\x1b[{};1H", y + 1);
             let mut style = None;
             for cell in row {
                 if cell.continuation {
                     continue;
                 }
                 if style != Some(cell.style) {
-                    out += &cell.style.ansi();
+                    cell.style.write_ansi(&mut self.out_buf);
                     style = Some(cell.style);
                 }
-                out += &cell.text;
+                cell.write_to(&mut self.out_buf);
             }
         }
         let cursor_changed = self
             .previous
             .as_ref()
             .is_none_or(|p| p.cursor != frame.cursor);
-        if !out.is_empty() || cursor_changed {
+        if !self.out_buf.is_empty() || cursor_changed {
             if let Some((x, y)) = frame.cursor {
-                out += &format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1);
+                let _ = write!(self.out_buf, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1);
             } else {
-                out += "\x1b[?25l";
+                self.out_buf.push_str("\x1b[?25l");
             }
             let mut stdout = io::stdout().lock();
             stdout.write_all(b"\x1b[?7l")?;
-            stdout.write_all(out.as_bytes())?;
+            stdout.write_all(self.out_buf.as_bytes())?;
             stdout.write_all(b"\x1b[?7h")?;
             stdout.flush()?;
         }
@@ -1137,17 +1303,40 @@ impl Terminal {
 }
 /// Leave the alternate screen, disable mouse and paste reporting, show the
 /// cursor, and restore the saved terminal settings. Safe to repeat.
-fn restore(saved: &str) {
+fn restore(saved: &SavedMode) {
     let _ = write!(
         io::stdout(),
         "\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?7h\x1b[r\x1b[?2004l\x1b[?25h\x1b[?1049l"
     );
     let _ = io::stdout().flush();
     if let Ok(tty) = File::open("/dev/tty") {
-        let _ = Command::new("stty")
-            .arg(saved)
-            .stdin(Stdio::from(tty))
-            .status();
+        match saved {
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            SavedMode::Termios(termios) => {
+                use std::os::fd::AsRawFd;
+                const TCSANOW: std::ffi::c_int = 0;
+                unsafe extern "C" {
+                    fn tcsetattr(
+                        fd: std::ffi::c_int,
+                        actions: std::ffi::c_int,
+                        termios_p: *const RawTermios,
+                    ) -> std::ffi::c_int;
+                }
+                let _ = unsafe { tcsetattr(tty.as_raw_fd(), TCSANOW, termios) };
+            }
+            SavedMode::Stty(saved) => {
+                let _ = Command::new("stty")
+                    .arg(saved)
+                    .stdin(Stdio::from(tty))
+                    .status();
+            }
+        }
     }
 }
 impl Drop for Terminal {

@@ -81,7 +81,7 @@ Start a local model server, such as Ollama (`ollama serve`, then `ollama pull qw
 pitty --local
 ```
 
-Inside Pitty, `/local` does the same: it finds Ollama, LM Studio, llama.cpp, vLLM, Jan, GPT4All, and Docker Model Runner on their usual ports (and Ollama at `OLLAMA_HOST`), lists every model they serve, and switches chat to the one you choose. Chat stays on your machine and needs no key. Pitty does not run models itself; it talks to the server you already use. A model needs function calling to use the file tools (Qwen 3 and Llama 3.1 or later do); for a chat-only model, type `/tools off`. Reasoning models such as Qwen 3 think before they answer, and the thinking counts against the output limit: if a reply comes back empty, raise it with `/tokens 8000`.
+Inside Pitty, `/local` does the same: it finds Ollama, LM Studio, llama.cpp, vLLM, Jan, GPT4All, Docker Model Runner, and Hottub Mesh on their usual ports (plus `OLLAMA_HOST` and `HOTTUB_MESH_URL`), lists every model they serve, and switches chat to the one you choose. Chat stays on your machine and needs no key. Pitty does not run models itself; it talks to the server you already use. A model needs function calling to use the file tools (Qwen 3 and Llama 3.1 or later do); for a chat-only model, type `/tools off`. Reasoning models such as Qwen 3 think before they answer, and the thinking counts against the output limit: if a reply comes back empty, raise it with `/tokens 8000`.
 
 ### Other cloud models
 
@@ -285,7 +285,7 @@ pitty --json "Say hello"
 pitty --no-history
 ```
 
-The default model is `nvidia/nemotron-3-ultra-550b-a55b:free`, with a 4096-token output cap and a 180-second timeout per request. A tool-enabled request makes up to 100 model requests (`--max-turns`), with up to eight tool calls per batch. In one-shot mode, reviews appear on the terminal: type `yes` to allow one action, `all` to allow it and the rest of the request, or press Enter to decline. Replies appear when generation completes; token streaming is not implemented. Requests are never retried automatically or switched to another model. `pitty --local "Say hello"` asks a model on this computer.
+The default model is `nvidia/nemotron-3-ultra-550b-a55b:free`, with a 4096-token output cap and a 180-second timeout per request. A tool-enabled request makes up to 100 model requests (`--max-turns`), with up to eight tool calls per batch. In one-shot mode, reviews appear on the terminal: type `yes` to allow one action, `all` to allow it and the rest of the request, or press Enter to decline. Terminal chat and `--acp` stream model tokens incrementally via Server-Sent Events (with transparent fallback to non-streaming JSON endpoints); one-shot `--json` stays non-streaming. Requests are never retried automatically or switched to another model. `pitty --local "Say hello"` asks a model on this computer.
 
 ## Storage and privacy
 

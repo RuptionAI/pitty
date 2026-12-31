@@ -19,7 +19,7 @@ pub const RELEASE: &str = "0.9.0";
 /// Cache-bust for archive URLs. Cloudflare kept the previous Apple Silicon
 /// tarball for 180 days under the bare filename, so a replaced archive needs
 /// a new query before the one-paste installer will see it.
-pub const ARCHIVE_CACHE: &str = "70e1c0d5";
+pub const ARCHIVE_CACHE: &str = "20261230";
 pub const ORIGIN: &str = "https://pitty.tech";
 /// Public source repository: `Some("https://github.com/RuptionAI/pitty")` once
 /// that repository is public. While it is private, the site neither links to

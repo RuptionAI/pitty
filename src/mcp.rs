@@ -404,12 +404,23 @@ impl Server {
             // so hosts may run them unprompted: a read that needs approval
             // (a credential-like file) is declined in every mode. --tools
             // auto still leaves changes and commands to the host's approval.
-            if gated && read_only_name(&name) {
+            let class = if !gated {
+                crate::tool_policy_cert::ToolClass::SafeRead
+            } else if read_only_name(&name) {
+                crate::tool_policy_cert::ToolClass::CredentialRead
+            } else {
+                crate::tool_policy_cert::ToolClass::MutateOrExec
+            };
+            if crate::tool_policy_cert::gate(
+                crate::tool_policy_cert::Channel::Mcp,
+                mode,
+                class,
+            ) != crate::tool_policy_cert::Gate::Allow
+            {
                 crate::audit::note("mcp", "refused", &name, &subject, "");
-                return Err(SENSITIVE_READ.into());
-            }
-            if mode != ToolsSetting::Auto && gated {
-                crate::audit::note("mcp", "refused", &name, &subject, "");
+                if class == crate::tool_policy_cert::ToolClass::CredentialRead {
+                    return Err(SENSITIVE_READ.into());
+                }
                 return Err("This action requires approval and is unavailable in read-only MCP mode. Restart with --tools auto only when the host can approve it.".into());
             }
             if worker_cancel.load(Ordering::SeqCst) {

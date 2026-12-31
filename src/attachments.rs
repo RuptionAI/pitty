@@ -32,7 +32,7 @@ fn configured_mib(
     let mib = value
         .parse::<u64>()
         .ok()
-        .filter(|v| (1..=maximum).contains(v))
+        .filter(|v| crate::budget_cert::valid_mib(*v, 1, maximum))
         .ok_or_else(|| format!("{name} must be a whole number from 1 to {maximum} MiB."))?;
     Ok(mib * MIB)
 }

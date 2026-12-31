@@ -21,7 +21,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const DEFAULT_URL: &str = "https://joinhottub.com";
@@ -40,7 +40,6 @@ const CATALOG_LIMIT: usize = 512 * 1024;
 const TOOL_LIMIT: usize = 48;
 const DESCRIPTION_CHARS: usize = 1000;
 const ARGUMENT_LIMIT: usize = 1024 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TIMEOUT: Duration = Duration::from_secs(45);
 const CANCELED: &str = "Organize request canceled.";
 /// One second, except in tests.
@@ -249,21 +248,10 @@ fn state(name: &str) -> &str {
 }
 
 fn cancelable_wait(wait: Duration, cancel: &AtomicBool) -> Result<(), Failure> {
-    let until = Instant::now() + wait;
-    while Instant::now() < until {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(Failure::Canceled);
-        }
-        std::thread::sleep(
-            Duration::from_millis(40).min(until.saturating_duration_since(Instant::now())),
-        );
-    }
-    Ok(())
-}
-
-async fn canceled(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(40)).await;
+    if crate::http::sleep_cancelable(wait, cancel) {
+        Err(Failure::Canceled)
+    } else {
+        Ok(())
     }
 }
 
@@ -434,27 +422,21 @@ impl Connection {
             };
             Failure::Unconfirmed(reason)
         };
-        let mut builder = reqwest::Client::builder()
-            .user_agent(concat!("pitty/", env!("CARGO_PKG_VERSION")))
-            .timeout(TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            // The key belongs to one address, so it never follows a redirect.
-            .redirect(reqwest::redirect::Policy::none());
-        if self.base.starts_with("http://") {
-            builder = builder.no_proxy();
+        let client = if self.base.starts_with("http://") {
+            crate::http::no_proxy_client()
+        } else {
+            crate::http::client_for(&self.base)
         }
-        let client = builder.build().map_err(failed)?;
+        .map_err(Failure::Unconfirmed)?;
         let url = format!("{}{path}", self.base);
         let request = match body {
             Some(body) => client.post(url).json(body),
             None => client.get(url),
         }
+        .timeout(TIMEOUT)
         .bearer_auth(&self.key)
         .header(reqwest::header::ACCEPT, "application/json");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| Failure::Unconfirmed(error.to_string()))?;
+        let runtime = crate::http::runtime().map_err(Failure::Unconfirmed)?;
         runtime.block_on(async {
             let work = async {
                 let mut response = request.send().await.map_err(failed)?;
@@ -481,7 +463,7 @@ impl Connection {
                     body: String::from_utf8_lossy(&bytes).into_owned(),
                 })
             };
-            tokio::select! { biased; () = canceled(cancel) => Err(Failure::Canceled), result = work => result }
+            tokio::select! { biased; () = crate::http::canceled(cancel) => Err(Failure::Canceled), result = work => result }
         })
     }
 

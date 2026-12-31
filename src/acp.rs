@@ -126,6 +126,8 @@ struct Turn {
     /// Unique in the conversation, also after Pitty has been restarted.
     label: usize,
     said: u64,
+    /// Text already emitted via `agent_message_chunk` during SSE streaming.
+    streamed: String,
     /// Calls the host knows, with the content that stays on them.
     calls: HashMap<u64, (CallKind, Vec<Value>)>,
     actions: Vec<ActionRecord>,
@@ -854,7 +856,7 @@ impl Agent {
             .get(session)
             .and_then(|session| session.turn.as_ref())
         {
-            turn.cancel.store(true, Ordering::SeqCst);
+            crate::http::cancel(&turn.cancel);
         }
         self.asked.retain(|_, asked| {
             if asked.session == session {
@@ -912,6 +914,7 @@ impl Agent {
             cancel: cancel.clone(),
             label: session.chat.messages.len(),
             said: 0,
+            streamed: String::new(),
             calls: HashMap::new(),
             actions: Vec::new(),
             closing: None,
@@ -992,14 +995,36 @@ impl Agent {
         let shown = |id: u64| format!("call-{label}-{id}");
         match event {
             ToolEvent::Progress(_) => {}
+            ToolEvent::Delta(piece) => {
+                if !piece.is_empty() && !turn.cancel.load(Ordering::SeqCst) {
+                    let clean = pitty_ui::sanitize(&piece);
+                    if !clean.is_empty() {
+                        turn.streamed.push_str(&clean);
+                        let id = format!("msg-{label}-stream-{}", turn.said);
+                        self.update(
+                            session,
+                            json!({"sessionUpdate": "agent_message_chunk", "messageId": id,
+                                "content": {"type": "text", "text": clean}}),
+                        );
+                    }
+                }
+            }
+            ToolEvent::DeltaReset => {
+                if !turn.streamed.is_empty() {
+                    turn.streamed.clear();
+                    turn.said += 1;
+                }
+            }
             ToolEvent::Said(words) => {
-                turn.said += 1;
-                let id = format!("msg-{label}-{}", turn.said);
-                self.update(
-                    session,
-                    json!({"sessionUpdate": "agent_message_chunk", "messageId": id,
-                        "content": {"type": "text", "text": words}}),
-                );
+                if turn.streamed.is_empty() {
+                    turn.said += 1;
+                    let id = format!("msg-{label}-{}", turn.said);
+                    self.update(
+                        session,
+                        json!({"sessionUpdate": "agent_message_chunk", "messageId": id,
+                            "content": {"type": "text", "text": words}}),
+                    );
+                }
             }
             ToolEvent::Started(call) => {
                 let mut update = described(&call, &shown(call.id));
@@ -1122,10 +1147,11 @@ impl Agent {
             return;
         };
         let outcome = &message["result"]["outcome"];
-        let choice = outcome["optionId"]
-            .as_str()
-            .filter(|_| outcome["outcome"] == "selected");
-        if choice == Some(ALWAYS) {
+        let verdict = crate::tool_policy_cert::classify_acp_reply(
+            outcome["outcome"] == "selected",
+            outcome["optionId"].as_str(),
+        );
+        if verdict == crate::tool_policy_cert::AcpVerdict::AllowSession {
             if let Some(session) = self.sessions.get(&asked.session) {
                 session.policy.set_auto(true);
             }
@@ -1139,7 +1165,9 @@ impl Agent {
                 json!({"sessionUpdate": "current_mode_update", "currentModeId": "auto"}),
             );
         }
-        let _ = asked.response.send(matches!(choice, Some(ONCE | ALWAYS)));
+        let _ = asked
+            .response
+            .send(verdict != crate::tool_policy_cert::AcpVerdict::Deny);
     }
 
     fn finished(&mut self, name: &str, number: u64, result: Result<ChatReply, String>) {
@@ -1194,11 +1222,25 @@ impl Agent {
             }
         };
         if let Some(words) = said {
-            self.update(
-                name,
-                json!({"sessionUpdate": "agent_message_chunk", "messageId": format!("msg-{}-0", turn.label),
-                    "content": {"type": "text", "text": words}}),
-            );
+            let unsent = if turn.streamed.is_empty() {
+                Some(words.as_str())
+            } else if let Some(rest) = words.strip_prefix(&turn.streamed) {
+                (!rest.is_empty()).then_some(rest)
+            } else {
+                Some(words.as_str())
+            };
+            if let Some(text) = unsent {
+                let msg_id = if turn.streamed.is_empty() {
+                    format!("msg-{}-0", turn.label)
+                } else {
+                    format!("msg-{}-stream-{}", turn.label, turn.said)
+                };
+                self.update(
+                    name,
+                    json!({"sessionUpdate": "agent_message_chunk", "messageId": msg_id,
+                        "content": {"type": "text", "text": text}}),
+                );
+            }
         }
         self.save(name);
         self.out.push(reply);

@@ -3,9 +3,11 @@ use crate::{
     history::{self, Conversation},
     interface::InterfaceKind,
 };
+mod commands;
 mod folder_browser;
 mod mouse_selection;
 mod organize_view;
+mod peer_view;
 mod task_view;
 mod tools_view;
 mod transcript_view;
@@ -268,6 +270,8 @@ struct App {
     pending_tools: bool,
     pending_stopping: bool,
     pending_actions: Vec<history::ActionRecord>,
+    streaming_reply: String,
+    streaming_rx: Option<Receiver<String>>,
     tool_streams: Vec<tools_view::ToolStream>,
     approvals: std::collections::VecDeque<tools_view::Approval>,
     approval_painted: Option<Instant>,
@@ -350,27 +354,10 @@ impl App {
         } else {
             history::dir()
         };
-        let mut chats = vec![];
-        let mut loaded_bytes = 0usize;
-        if let Some(dir) = &dir
-            && let Ok(entries) = fs::read_dir(dir)
-        {
-            let mut entries: Vec<_> = entries.flatten().collect();
-            entries
-                .sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
-            for entry in entries.into_iter().take(100) {
-                if loaded_bytes >= 192 * 1024 * 1024 {
-                    break;
-                }
-                if entry.path().extension().is_some_and(|s| s == "json")
-                    && let Some((chat, bytes)) = history::read(&entry.path())
-                {
-                    loaded_bytes += bytes;
-                    chats.push(chat);
-                }
-            }
-        }
-        chats.sort_by_key(|c| c.updated);
+        let mut chats = match &dir {
+            Some(dir) => history::load_summaries(dir, 100),
+            None => Vec::new(),
+        };
         chats.push(Conversation::new(&args.model));
         let active = chats.len() - 1;
         let auto = args.tools == crate::ToolsSetting::Auto;
@@ -384,6 +371,8 @@ impl App {
             pending_tools: false,
             pending_stopping: false,
             pending_actions: Vec::new(),
+            streaming_reply: String::new(),
+            streaming_rx: None,
             tool_streams: Vec::new(),
             approvals: tools_view::approvals(),
             approval_painted: None,
@@ -497,7 +486,7 @@ impl App {
             return true;
         };
         let chat = &self.chats[index];
-        if chat.messages.is_empty() {
+        if chat.unloaded.is_some() || chat.messages.is_empty() {
             return true;
         }
         if let Err(error) = history::save(dir, chat) {
@@ -1008,1062 +997,6 @@ impl App {
             }
         }
     }
-    fn command(&mut self, name: &str, arg: &str) -> Result<(), String> {
-        match name {
-            "tools" | "run" | "exec" | "actions" | "audit" => self.tool_command(name, arg)?,
-            "agent" | "agents" => self.task_command(name, arg)?,
-            "pwd" => {
-                let mut lines = vec![
-                    self.working_dir
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|e| format!("Working folder unavailable: {e}")),
-                    String::new(),
-                    "Connected folders:".into(),
-                ];
-                if let Ok(store) = &self.folders {
-                    lines.extend(store.roots.iter().map(|f| f.path.display().to_string()));
-                }
-                self.panel("Working directory", lines);
-            }
-            "name" | "team" => {
-                let profile = self.profile.as_mut().map_err(|e| e.clone())?;
-                if !arg.is_empty() {
-                    if name == "name" {
-                        profile.set_name(arg)?;
-                    } else {
-                        profile.set_team(arg)?;
-                    }
-                }
-                self.status = format!(
-                    "Name: {} · Team: {} · display labels stay local.",
-                    profile.name,
-                    if profile.team.is_empty() {
-                        "none"
-                    } else {
-                        &profile.team
-                    }
-                );
-            }
-            "select" => self.toggle_selection(),
-            "connect" | "disconnect" | "folders" | "files" => self.folder_command(name, arg)?,
-            "attach" => {
-                if arg.is_empty() {
-                    return Err("Use /attach PATH, or drag a file into the composer.".into());
-                }
-                self.attach_text_in_background(arg.to_string())?;
-            }
-            "attachments" => self.panel(
-                "Staged attachments · /detach NUMBER or /detach all",
-                self.attachments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        format!(
-                            "{}  {} · {} · {} KiB encoded",
-                            i + 1,
-                            f.name,
-                            f.kind,
-                            f.data.len() / 1024
-                        )
-                    })
-                    .collect(),
-            ),
-            "detach" => {
-                if arg == "all" {
-                    self.attachments.clear();
-                } else {
-                    let index = arg
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| *n > 0 && *n <= self.attachments.len())
-                        .ok_or("Use /detach NUMBER from /attachments, or /detach all.")?;
-                    self.attachments.remove(index - 1);
-                }
-                self.status = "Staged attachments updated.".into();
-            }
-            "key" => {
-                if !arg.is_empty() {
-                    return Err("Type /key alone, then paste into the masked field.".into());
-                }
-                self.key_mode = true;
-                self.key_for = organize_view::KeyFor::Chat;
-                self.input.clear();
-                self.status = match self.args.interface {
-                    InterfaceKind::OpenRouter => {
-                        "Paste your OpenRouter API key. Enter saves; Esc cancels.".into()
-                    }
-                    InterfaceKind::OpenAI => {
-                        "Paste your OpenAI API key. Enter saves; Esc cancels.".into()
-                    }
-                    InterfaceKind::Compatible => {
-                        "Paste the key for this endpoint. Enter saves; Esc cancels.".into()
-                    }
-                };
-            }
-            "interface" => self.set_interface(arg)?,
-            "help" => {
-                let mut lines = vec![
-                    "COMMANDS — use ↑/↓ to scroll; Esc to return".into(),
-                    String::new(),
-                ];
-                for (n, a, d) in COMMANDS {
-                    lines.push(format!("/{n} {a}"));
-                    lines.push(format!("  {d}"));
-                }
-                lines.extend([
-                    String::new(),
-                    "Enter send · Ctrl+J or Alt+Enter newline · Ctrl+U clear draft".into(),
-                    "Ctrl+K deletes to the end of the line · Ctrl+L redraws the screen".into(),
-                    "Drag over chat text · click [Copy selection] or Ctrl+Y".into(),
-                    "Esc clears a selection · F2 uses native terminal selection".into(),
-                    "Ctrl+C stop; press again to request closing".into(),
-                    "Shift+Tab switches tools between ask and auto".into(),
-                    "At a review: Y runs once · A approves this and the rest · N, Enter, or Esc declines".into(),
-                    "/local finds Ollama, LM Studio, llama.cpp, and other servers on this computer".into(),
-                    "In a peer room, Enter talks to people; arrows move ASCII art.".into(),
-                    "// starts a message with a literal slash".into(),
-                ]);
-                self.panel("Help", lines);
-            }
-            "new" => self.new_chat(),
-            "chats" => {
-                let lines = self
-                    .chats
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| format!("{}  {}  [{}]", i + 1, c.title, c.model))
-                    .collect();
-                self.panel("Conversations — /open NUMBER", lines);
-            }
-            "open" => {
-                let n = arg
-                    .parse::<usize>()
-                    .map_err(|_| "Use /open NUMBER from /chats.")?;
-                if n == 0 || n > self.chats.len() {
-                    return Err("Conversation number is out of range.".into());
-                }
-                self.agents_view = false;
-                self.active = n - 1;
-                self.args.model = self.chats[self.active].model.clone();
-                self.agents_view = false;
-                self.panel = None;
-                self.scroll_anchor = None;
-                self.scroll_back = 0;
-                self.status = format!("Opened {}", self.chats[self.active].title);
-            }
-            "rename" => {
-                if arg.is_empty() {
-                    return Err("Use /rename TITLE.".into());
-                }
-                self.chats[self.active].title = clean(arg).chars().take(80).collect();
-                self.status = "Conversation renamed.".into();
-                self.save();
-            }
-            "delete" | "clear" => {
-                if arg != "confirm" {
-                    return Err(format!(
-                        "Use /{name} confirm to {} this conversation.",
-                        if name == "delete" { "delete" } else { "clear" }
-                    ));
-                }
-                // Remove the saved copy even if /history off was used later
-                // in this session; a deleted chat must not return on restart.
-                if let Some(dir) = self.history_dir.clone().or_else(history::dir) {
-                    let p = dir.join(format!("{}.json", self.chats[self.active].id));
-                    match fs::remove_file(p) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                if name == "delete" {
-                    self.chats.remove(self.active);
-                    if self.chats.is_empty() {
-                        self.chats.push(Conversation::new(&self.args.model));
-                    }
-                    self.active = self.active.min(self.chats.len() - 1);
-                    self.args.model = self.chats[self.active].model.clone();
-                } else {
-                    self.chats[self.active] = Conversation::new(&self.args.model);
-                }
-                self.agents_view = false;
-                self.panel = None;
-                self.scroll_anchor = None;
-                self.scroll_back = 0;
-                self.status = format!(
-                    "Conversation {}.",
-                    if name == "delete" {
-                        "deleted"
-                    } else {
-                        "cleared"
-                    }
-                );
-            }
-            "copy" => self.copy(arg)?,
-            "export" => {
-                if arg.is_empty() {
-                    return Err(
-                        "Use /export PATH.md. Existing files will not be overwritten.".into(),
-                    );
-                }
-                // Accept ~, quotes, and escaped spaces like /attach and /connect.
-                let paths = crate::attachments::path_tokens(arg)?;
-                let [path] = paths.as_slice() else {
-                    return Err("Use /export with one path; quote a path that has spaces.".into());
-                };
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut f = options
-                    .open(path)
-                    .map_err(|e| format!("Cannot export to {}: {e}", path.display()))?;
-                f.write_all(self.transcript().as_bytes())
-                    .map_err(|e| e.to_string())?;
-                self.status = format!("Exported to {}", path.display());
-            }
-            "save" => {
-                if self.history_dir.is_none() {
-                    return Err("History saving is off. Use /history on first.".into());
-                }
-                self.status = "Conversation saved.".into();
-                self.save();
-            }
-            "history" => {
-                match arg {
-                    "on" => {
-                        self.history_dir = history::dir();
-                        self.args.no_history = false;
-                    }
-                    "off" => {
-                        self.history_dir = None;
-                        self.args.no_history = true;
-                    }
-                    "" => {}
-                    _ => return Err("Use /history on or /history off.".into()),
-                }
-                self.status = format!(
-                    "History saving: {}",
-                    if self.history_dir.is_some() {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                );
-            }
-            "tokens" => {
-                if !arg.is_empty() {
-                    self.args.max_tokens = arg
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|v| *v > 0)
-                        .ok_or("Token limit must be a positive integer.")?;
-                }
-                self.status = if self.args.interface.extensions() {
-                    format!(
-                        "Output limit: {} tokens. Your key's dollar limit is configured in OpenRouter.",
-                        self.args.max_tokens
-                    )
-                } else {
-                    format!(
-                        "Output limit: {} tokens. The token cap is not a dollar budget.",
-                        self.args.max_tokens
-                    )
-                };
-            }
-            "timeout" => {
-                if !arg.is_empty() {
-                    self.args.timeout = arg
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|v| *v > 0 && *v <= 3600)
-                        .ok_or("Timeout must be 1–3600 seconds.")?;
-                }
-                self.status = format!("Request timeout: {} seconds", self.args.timeout);
-            }
-            "system" => {
-                match arg {
-                    "" => {}
-                    "off" => self.args.system = None,
-                    _ => self.args.system = Some(arg.into()),
-                }
-                self.panel(
-                    "System instruction",
-                    vec![
-                        self.args
-                            .system
-                            .clone()
-                            .unwrap_or_else(|| "No system instruction set.".into()),
-                    ],
-                );
-            }
-            "model" => {
-                if arg.is_empty() {
-                    self.open_picker(Picker::Models, "");
-                    if self.models.is_empty() {
-                        self.load_models();
-                    }
-                } else {
-                    let id = if let Ok(n) = arg.parse::<usize>() {
-                        let model = self
-                            .models
-                            .get(n.saturating_sub(1))
-                            .filter(|_| n > 0)
-                            .cloned()
-                            .ok_or("Use a number shown in /models or /local.")?;
-                        if let Some((server, base)) = &model.server {
-                            return self.use_local_model(&model.id, server, base);
-                        }
-                        model.id
-                    } else {
-                        arg.into()
-                    };
-                    crate::interface::check_model_id(self.args.interface, &id)?;
-                    if self.models.iter().any(|m| m.id == id && !m.supports_chat()) {
-                        return Err("This model uses a specialized endpoint, not text chat. Choose a chat model.".into());
-                    }
-                    if self.args.model == id {
-                        self.status =
-                            "This model is already selected; conversation preserved.".into();
-                        return Ok(());
-                    }
-                    self.args.model = id;
-                    let draft = self.input.value();
-                    let attachments = std::mem::take(&mut self.attachments);
-                    self.new_chat();
-                    self.input.set(&draft);
-                    self.attachments = attachments;
-                    self.status = format!(
-                        "Selected {}. New conversation started; no prompt sent.",
-                        self.args.model
-                    );
-                }
-            }
-            "models" => {
-                // A list from /local belongs to local servers; list this
-                // interface's own models instead.
-                if self.models.first().is_some_and(|m| m.server.is_some()) {
-                    self.models.clear();
-                }
-                self.open_picker(Picker::Models, arg);
-                if self.models.is_empty() {
-                    self.load_models();
-                }
-            }
-            "local" => {
-                if !arg.is_empty() {
-                    return Err("Type /local alone.".into());
-                }
-                if self.pending.is_some() {
-                    return Err("A request is active. Ctrl+C stops it.".into());
-                }
-                self.find_local_models();
-            }
-            "turns" => {
-                if !arg.is_empty() {
-                    self.args.max_turns = arg
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|n| (1..=1000).contains(n))
-                        .ok_or("Use /turns with a number from 1 to 1000.")?;
-                }
-                self.status = format!(
-                    "One request may use up to {} model turns. Ask checks in every {}; Auto keeps going.",
-                    self.args.max_turns,
-                    chat::CHECK_IN_TURNS
-                );
-            }
-            "web" => self.web_command(arg)?,
-            "organize" => self.organize_command(arg)?,
-            "status" => self.panel(
-                "Session settings",
-                vec![
-                    format!(
-                        "Chat interface: {}{}",
-                        self.args.interface.label(),
-                        self.args
-                            .base_url
-                            .as_deref()
-                            .map(|url| if crate::local::is_loopback(url) {
-                                format!(" · {url} (this computer)")
-                            } else {
-                                format!(" · {url}")
-                            })
-                            .unwrap_or_default()
-                    ),
-                    format!("Model: {}", self.args.model),
-                    format!(
-                        "Local tools: {}",
-                        match self.args.tools {
-                            crate::ToolsSetting::Ask => {
-                                "ask (each change and command waits for Y; Shift+Tab for auto)"
-                            }
-                            crate::ToolsSetting::Auto => {
-                                "auto (changes and commands run without review; Shift+Tab for ask)"
-                            }
-                            crate::ToolsSetting::Off => "off",
-                        }
-                    ),
-                    format!(
-                        "Model turns per request: up to {} (Ask checks in every {})",
-                        self.args.max_turns,
-                        chat::CHECK_IN_TURNS
-                    ),
-                    format!(
-                        "Web search: {}",
-                        match self.args.web_search() {
-                            Ok(crate::WebSearch::Off) => "off".to_string(),
-                            Ok(crate::WebSearch::Hosted) => {
-                                "on, OpenRouter's hosted search (charges may apply)".to_string()
-                            }
-                            Ok(crate::WebSearch::Pitty(provider)) => {
-                                format!("on, {} ({})", provider.label(), provider.destination())
-                            }
-                            Err(error) => format!("unavailable: {error}"),
-                        }
-                    ),
-                    format!(
-                        "Organize: {}",
-                        match self.organize_on() {
-                            Some(connection) => format!(
-                                "on, as {} at {}. What the model would send there waits for Y in ask",
-                                connection.agent(),
-                                connection.host()
-                            ),
-                            None => "off (/organize lists the work assigned to Pitty)".into(),
-                        }
-                    ),
-                    format!("Output limit: {} tokens", self.args.max_tokens),
-                    format!("Timeout: {} seconds", self.args.timeout),
-                    format!("Messages: {}", self.chats[self.active].messages.len()),
-                    format!(
-                        "Saved history: {}",
-                        self.history_dir
-                            .as_ref()
-                            .map_or("off".into(), |d| d.display().to_string())
-                    ),
-                    "Interface: Pitty (Rust, zero dependencies)".into(),
-                    "Commands and validation: embedded Rust WebAssembly".into(),
-                ],
-            ),
-            "theme" => {
-                self.theme = match arg {
-                    "auto" => Theme::Auto,
-                    "light" => Theme::Light,
-                    "dark" => Theme::Dark,
-                    "" => {
-                        self.status = "Themes: /theme auto, /theme light, /theme dark".into();
-                        return Ok(());
-                    }
-                    _ => return Err("Use /theme auto, light, or dark.".into()),
-                };
-                self.status = format!("Theme: {arg}");
-            }
-            "sidebar" => {
-                self.sidebar = match arg {
-                    "show" => true,
-                    "hide" => false,
-                    "" => !self.sidebar,
-                    _ => return Err("Use /sidebar show or hide.".into()),
-                };
-                self.status = "Layout updated.".into();
-            }
-            "mouse" => {
-                self.args.no_mouse = match arg {
-                    "on" => false,
-                    "off" => true,
-                    "" => !self.args.no_mouse,
-                    _ => return Err("Use /mouse on or /mouse off.".into()),
-                };
-                self.status = if self.args.no_mouse { "Mouse reporting off. Native selection enabled; PgUp/PgDn scroll chat." } else { "Mouse scrolling on. Scroll over the chat; /mouse off restores native selection." }.into();
-            }
-            "compact" => {
-                self.compact = match arg {
-                    "on" => true,
-                    "off" => false,
-                    "" => !self.compact,
-                    _ => return Err("Use /compact on or off.".into()),
-                };
-                self.status = "Message spacing updated.".into();
-            }
-            "top" => {
-                self.scroll_anchor = None;
-                self.scroll_back = usize::MAX;
-            }
-            "bottom" => {
-                self.scroll_anchor = None;
-                self.scroll_back = 0;
-            }
-            "search" => {
-                if arg.is_empty() {
-                    return Err("Use /search WORDS.".into());
-                }
-                let query = arg.to_lowercase();
-                let lines = self.chats[self.active]
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.content.to_lowercase().contains(&query))
-                    .map(|(i, m)| format!("Message {} · {}\n{}", i + 1, m.role, clean(&m.content)))
-                    .collect();
-                self.panel("Search results", lines);
-            }
-            "retry" => {
-                if self.sent.is_empty() {
-                    return Err("No previous prompt to retry.".into());
-                }
-                self.input.set(&if self.sent.starts_with('/') {
-                    format!("/{}", self.sent)
-                } else {
-                    self.sent.clone()
-                });
-                self.send();
-            }
-            "peer" => self.peer_command(arg)?,
-            "quit" => self.confirm_quit = true,
-            _ => return Err("Unknown command. Use /help.".into()),
-        }
-        Ok(())
-    }
-    fn peer_name(&self) -> String {
-        self.profile
-            .as_ref()
-            .ok()
-            .map(|profile| profile.name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("pitty")
-            .chars()
-            .take(40)
-            .collect()
-    }
-    fn peer_connected(&self) -> bool {
-        self.peer
-            .as_ref()
-            .is_some_and(crate::peer::Link::is_connected)
-    }
-    fn ensure_peer(&self) -> Result<(), String> {
-        if self.peer_connected() {
-            Ok(())
-        } else {
-            Err("Host or join a room first. /peer host starts one; /peer join ROOM walks in. Nothing is stored on a server.".into())
-        }
-    }
-    fn begin_peer(&mut self, link: crate::peer::Link, status: String) {
-        self.peer = Some(link);
-        self.peer_room = None;
-        self.peer_open = true;
-        self.peer_art = false;
-        self.panel = None;
-        self.agents_view = false;
-        self.status = status;
-    }
-    fn peer_shutdown(&mut self) {
-        self.peer_open = false;
-        self.peer_art = false;
-        self.peer_room = None;
-        if let Some(link) = self.peer.take() {
-            drop(link);
-        }
-    }
-    fn peer_command(&mut self, arg: &str) -> Result<(), String> {
-        let arg = arg.trim();
-        let (verb, rest) = if arg.is_empty() {
-            ("", "")
-        } else {
-            arg.split_once(char::is_whitespace).unwrap_or((arg, ""))
-        };
-        let rest = rest.trim();
-        match verb {
-            "" => self.open_peer(),
-            "host" => self.host_peer(rest),
-            "join" => self.join_peer(rest),
-            "leave" => {
-                if self.peer.is_none() && !self.peer_open {
-                    self.status = "No peer room. Nothing is stored on a server.".into();
-                    return Ok(());
-                }
-                self.peer_shutdown();
-                self.status = "Left the room. Nothing was stored.".into();
-                Ok(())
-            }
-            "art" if rest.is_empty() => {
-                self.ensure_peer()?;
-                self.peer_open = true;
-                self.peer_art = true;
-                self.panel = None;
-                self.input.clear();
-                self.status = "ASCII art · Alt+Enter newline · Enter places · Esc cancels".into();
-                Ok(())
-            }
-            "art" => {
-                self.ensure_peer()?;
-                let rows = crate::peer::builtin(rest).ok_or_else(|| {
-                    "Use /peer art, or /peer art cat, ship, crab, or spark.".to_string()
-                })?;
-                let name = rest.to_ascii_lowercase();
-                self.peer
-                    .as_ref()
-                    .ok_or_else(|| {
-                        "Host or join a room first. Nothing is stored on a server.".to_string()
-                    })?
-                    .place(&name, rows)?;
-                self.peer_open = true;
-                self.peer_art = false;
-                self.panel = None;
-                self.status = format!("Shared {name}. Arrows move it when the draft is empty.");
-                Ok(())
-            }
-            "move" => {
-                self.ensure_peer()?;
-                let (dx, dy) = crate::peer::direction(rest).ok_or_else(|| {
-                    "Use /peer move left, right, up, down, h, j, k, or l.".to_string()
-                })?;
-                self.nudge_selected(dx, dy)?;
-                Ok(())
-            }
-            "pick" => self.pick_peer(rest),
-            _ => Err("Use /peer, /peer host, /peer join ROOM, /peer art, /peer move, /peer pick N, or /peer leave.".into()),
-        }
-    }
-    fn open_peer(&mut self) -> Result<(), String> {
-        if self.peer.as_ref().is_some_and(|link| !link.is_finished()) {
-            self.peer_open = true;
-            self.peer_art = false;
-            self.panel = None;
-            self.status = "Peer room open. Nothing is stored on a server.".into();
-            return Ok(());
-        }
-        let link = crate::peer::Link::discover(&self.peer_name())?;
-        self.begin_peer(
-            link,
-            "Listening for nearby Pitty terminals. Nothing is stored on a server.".into(),
-        );
-        Ok(())
-    }
-    fn host_peer(&mut self, rest: &str) -> Result<(), String> {
-        if self
-            .peer
-            .as_ref()
-            .is_some_and(|link| link.is_connected() && link.role() == crate::peer::RoleKind::Host)
-        {
-            self.peer_open = true;
-            self.peer_art = false;
-            self.panel = None;
-            if let Some(link) = self.peer.as_ref() {
-                self.status = peer_host_status(link);
-            }
-            return Ok(());
-        }
-        if self.peer_connected() {
-            return Err("Leave this room first with /peer leave.".into());
-        }
-        let link = crate::peer::Link::host(&self.peer_name(), rest)?;
-        let status = peer_host_status(&link);
-        self.begin_peer(link, status);
-        Ok(())
-    }
-    fn join_peer(&mut self, rest: &str) -> Result<(), String> {
-        if rest.is_empty() {
-            return Err("Use /peer join ROOM.".into());
-        }
-        if self.peer_connected() {
-            return Err("Leave this room first with /peer leave.".into());
-        }
-        if rest.chars().all(|ch| ch.is_ascii_digit()) {
-            let number: u16 = rest
-                .parse()
-                .map_err(|_| "Use a room number from 1 to 999.".to_string())?;
-            let addr = self
-                .peer_room
-                .as_ref()
-                .and_then(|room| {
-                    room.nearby
-                        .iter()
-                        .find(|near| near.number == number)
-                        .map(|near| near.address.clone())
-                })
-                .map(Ok)
-                .unwrap_or_else(|| crate::peer::locate_room(number))?;
-            let link = crate::peer::Link::join_room(&self.peer_name(), &addr, number)
-                .map_err(|_| format!("Cannot join room {number}."))?;
-            self.begin_peer(
-                link,
-                format!("Joined room {number}. Nothing is stored on a server."),
-            );
-            return Ok(());
-        }
-        if rest.contains(':') {
-            let link = crate::peer::Link::join(&self.peer_name(), rest)
-                .map_err(|_| "Cannot join that room.".to_string())?;
-            self.begin_peer(
-                link,
-                "Joined the room. Nothing is stored on a server.".into(),
-            );
-            return Ok(());
-        }
-        Err("Use /peer join ROOM.".into())
-    }
-    fn pick_peer(&mut self, rest: &str) -> Result<(), String> {
-        self.ensure_peer()?;
-        let number: usize = rest
-            .parse()
-            .map_err(|_| "Use /peer pick N from the drawing list.".to_string())?;
-        let id = self
-            .peer_room
-            .as_ref()
-            .and_then(|room| room.arts.get(number.wrapping_sub(1)))
-            .map(|art| art.id)
-            .ok_or_else(|| "That drawing is not in the room.".to_string())?;
-        if let Some(room) = &mut self.peer_room {
-            room.selected = Some(id);
-        }
-        if let Some(link) = self.peer.as_ref() {
-            link.pick(id)?;
-        }
-        self.peer_open = true;
-        self.status = format!("Selected drawing {number}. Arrows move it.");
-        Ok(())
-    }
-    fn nudge_selected(&mut self, dx: i16, dy: i16) -> Result<(), String> {
-        let id = self
-            .peer_room
-            .as_ref()
-            .and_then(|room| room.selected)
-            .ok_or_else(|| "Pick a drawing with /peer pick N.".to_string())?;
-        let sent = self.peer.as_ref().map(|link| link.nudge(id, dx, dy));
-        match sent {
-            Some(Ok(())) => {}
-            Some(Err(error)) => return Err(error),
-            None => {
-                return Err("Host or join a room first. Nothing is stored on a server.".into());
-            }
-        }
-        if let Some(room) = &mut self.peer_room
-            && let Some(index) = room.arts.iter().position(|art| art.id == id)
-        {
-            let (x, y) = crate::peer::nudge(room.arts[index].x, room.arts[index].y, dx, dy);
-            let mut art = room.arts.remove(index);
-            art.x = x;
-            art.y = y;
-            room.arts.push(art);
-        }
-        self.peer_open = true;
-        Ok(())
-    }
-    fn place_peer_art(&mut self, text: &str) {
-        let rows: Vec<String> = text.split('\n').map(str::to_string).collect();
-        match crate::peer::prepare_rows(&rows) {
-            Ok(rows) => {
-                let placed = self.peer.as_ref().map(|link| link.place("art", rows));
-                match placed {
-                    Some(Ok(())) => {
-                        self.input.clear();
-                        self.peer_art = false;
-                        self.peer_open = true;
-                        self.status = "Placed. Arrows move it when the draft is empty.".into();
-                    }
-                    Some(Err(error)) => self.status = error,
-                    None => {
-                        self.status = "Host or join a room before sharing art.".into();
-                    }
-                }
-            }
-            Err(error) => self.status = error,
-        }
-    }
-    fn say_to_peer(&mut self, text: &str) {
-        if !self.attachments.is_empty() {
-            self.status =
-                "Peer chat sends text only. /detach files before messaging the room.".into();
-            return;
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        match self.peer.as_ref().map(|link| link.say(text)) {
-            Some(Ok(())) => {
-                self.input.clear();
-                self.peer_open = true;
-                self.status = "Sent to the room.".into();
-            }
-            Some(Err(error)) => self.status = error,
-            None => {
-                self.status = "Host or join a room first. Nothing is stored on a server.".into();
-            }
-        }
-    }
-    fn peer_arrows(&self) -> bool {
-        self.peer_open
-            && !self.peer_art
-            && self.input.is_empty()
-            && self.panel.is_none()
-            && self.picker.is_none()
-            && self.suggestions().is_empty()
-            && self.peer_connected()
-            && self
-                .peer_room
-                .as_ref()
-                .is_some_and(|room| room.connected() && room.selected.is_some())
-    }
-    fn receive_peer(&mut self) -> bool {
-        let Some(link) = self.peer.as_ref() else {
-            return false;
-        };
-        let update = link.poll();
-        if update.room.is_none() && update.notes.is_empty() {
-            return false;
-        }
-        let was_closed = self.peer_room.as_ref().is_some_and(|room| room.closed);
-        let mut hidden_say = None;
-        if let Some(room) = update.room {
-            let previous = self.peer_room.as_ref().and_then(|existing| {
-                existing
-                    .says
-                    .last()
-                    .map(|say| (say.by.clone(), say.text.clone()))
-            });
-            let latest = room
-                .says
-                .last()
-                .map(|say| (say.by.clone(), say.text.clone()));
-            if !self.peer_open && latest != previous {
-                hidden_say = latest;
-            }
-            let closed = room.closed;
-            self.peer_room = Some(room);
-            if closed && !was_closed && update.notes.is_empty() {
-                self.status = "The host left. The room ended.".into();
-            }
-        }
-        if let Some(note) = update.notes.last() {
-            self.status = note.clone();
-        } else if let Some((by, text)) = hidden_say {
-            let preview: String = text.chars().take(80).collect();
-            self.status = format!("Peer · {by}: {preview} — /peer opens the room");
-        }
-        true
-    }
-    fn draw_peer(
-        &self,
-        frame: &mut Frame,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        colors: &Colors,
-    ) {
-        if w == 0 || h == 0 {
-            return;
-        }
-        frame.text(
-            x,
-            y,
-            "PEER · nothing is stored on a server",
-            colors.accent,
-            w,
-        );
-        let Some(room) = self.peer_room.as_ref() else {
-            if h > 2 {
-                frame.text(x, y + 2, "Opening the room…", colors.muted, w);
-            }
-            return;
-        };
-        if h == 1 {
-            return;
-        }
-        let people = if room.peers.len() <= 1 {
-            "Just you".to_string()
-        } else {
-            format!("With {}", room.peers.join(", "))
-        };
-        let mut row = 1;
-        if room.number > 0 || room.connected() {
-            let heading = if room.number > 0 {
-                format!("Room {} · {people}", room.number)
-            } else {
-                people
-            };
-            frame.text(x, y + row, &heading, colors.muted, w);
-            row += 1;
-        }
-        if row >= h {
-            return;
-        }
-        if room.connected() {
-            if room.peers.len() <= 1 && room.number > 0 {
-                frame.text(
-                    x,
-                    y + row,
-                    &format!("Another Pitty joins with /peer join {}", room.number),
-                    colors.base,
-                    w,
-                );
-                row += 1;
-            }
-            let ink = Self::ink_rows(&crate::peer::canvas(&room.arts));
-            let min_chat = if room.says.is_empty() {
-                1
-            } else {
-                room.says.len().clamp(1, 6)
-            };
-            let art_budget = h.saturating_sub(row + min_chat + 1);
-            let art_show = if room.arts.is_empty() {
-                0
-            } else {
-                ink.len().min(6).min(art_budget.saturating_sub(1))
-            };
-            let art_block = if room.arts.is_empty() || art_show == 0 {
-                0
-            } else {
-                1 + art_show
-            };
-            let chat_rows = h.saturating_sub(row + art_block);
-            Self::draw_peer_says(frame, x, y + row, w, chat_rows, room, colors);
-            row += chat_rows;
-            if art_block > 0 && row < h {
-                let listing = room
-                    .arts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, art)| {
-                        let mark = if room.selected == Some(art.id) {
-                            "›"
-                        } else {
-                            " "
-                        };
-                        format!("{mark}{} {} ({},{})", index + 1, art.name, art.x, art.y)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                frame.text(x, y + row, &listing, colors.muted, w);
-                row += 1;
-                let rainbow = if self.dark() {
-                    [
-                        (255, 117, 131),
-                        (255, 181, 91),
-                        (178, 215, 85),
-                        (95, 190, 255),
-                        (198, 149, 255),
-                    ]
-                } else {
-                    [
-                        (191, 41, 58),
-                        (164, 82, 5),
-                        (49, 125, 56),
-                        (33, 100, 178),
-                        (133, 57, 164),
-                    ]
-                };
-                let start = ink.len().saturating_sub(art_show);
-                for (index, line) in ink.iter().skip(start).take(art_show).enumerate() {
-                    if row + index >= h {
-                        break;
-                    }
-                    frame.text(
-                        x,
-                        y + row + index,
-                        line,
-                        Style::new(Some(rainbow[index % 5]), colors.base.bg, true),
-                        w,
-                    );
-                }
-            }
-            return;
-        }
-        frame.text(x, y + row, "Rooms", colors.accent, w);
-        row += 1;
-        if room.nearby.is_empty() {
-            let hint = if room.discovery {
-                "None yet. /peer host starts a room. /peer join ROOM walks in."
-            } else {
-                "Nearby rooms are not visible. /peer host starts one. /peer join ROOM walks in."
-            };
-            if row < h {
-                frame.text(x, y + row, hint, colors.muted, w);
-            }
-            return;
-        }
-        for (index, near) in room.nearby.iter().enumerate() {
-            if row + index >= h {
-                break;
-            }
-            frame.text(
-                x,
-                y + row + index,
-                &format!("  {}  {}", near.number, near.name),
-                colors.base,
-                w,
-            );
-        }
-    }
-    fn ink_rows(stage: &[String]) -> Vec<String> {
-        let Some(start) = stage.iter().position(|line| !line.trim().is_empty()) else {
-            return Vec::new();
-        };
-        let end = stage
-            .iter()
-            .rposition(|line| !line.trim().is_empty())
-            .unwrap_or(start);
-        stage[start..=end].to_vec()
-    }
-    fn draw_peer_says(
-        frame: &mut Frame,
-        x: usize,
-        y: usize,
-        w: usize,
-        rows: usize,
-        room: &crate::peer::Room,
-        colors: &Colors,
-    ) {
-        if rows == 0 || w == 0 {
-            return;
-        }
-        if room.says.is_empty() {
-            frame.text(
-                x,
-                y,
-                "No messages yet. Type below and press Enter.",
-                colors.muted,
-                w,
-            );
-            return;
-        }
-        let mut lines: Vec<(Style, String, Style, String)> = Vec::new();
-        for say in &room.says {
-            let style = if say.by == "room" {
-                colors.muted
-            } else {
-                colors.accent
-            };
-            let prefix = format!("{} · ", say.by);
-            let prefix_w = width(&prefix);
-            let body_w = w.saturating_sub(prefix_w).max(1);
-            let wrapped = wrap(&say.text, body_w);
-            let first = wrapped.first().map(String::as_str).unwrap_or("");
-            lines.push((style, prefix, colors.base, first.to_string()));
-            for extra in wrapped.iter().skip(1) {
-                lines.push((
-                    colors.base,
-                    " ".repeat(prefix_w.min(w)),
-                    colors.base,
-                    extra.clone(),
-                ));
-            }
-        }
-        let start = lines.len().saturating_sub(rows);
-        for (index, (name_style, prefix, body_style, body)) in lines.iter().skip(start).enumerate()
-        {
-            frame.text(x, y + index, prefix, *name_style, w);
-            let prefix_w = width(prefix);
-            if prefix_w < w {
-                frame.text(x + prefix_w, y + index, body, *body_style, w - prefix_w);
-            }
-        }
-    }
     fn send(&mut self) {
         let control = self.input.value();
         let control = control.trim();
@@ -2249,6 +1182,9 @@ impl App {
         self.pending_tools = args.tools != crate::ToolsSetting::Off;
         self.pending_stopping = false;
         self.pending_actions.clear();
+        self.streaming_reply.clear();
+        let (delta_tx, delta_rx) = mpsc::channel();
+        self.streaming_rx = (args.tools == crate::ToolsSetting::Off).then_some(delta_rx);
         let roots = self.tool_roots();
         let events = self.tool_channel("Pitty".into(), cancel.clone());
         let policy = self.policy.clone();
@@ -2263,7 +1199,9 @@ impl App {
                         chat::request_with_tools(&args, &request, cancel, kit, events, policy)
                     })
             } else {
-                chat::request(&args, &request, cancel)
+                chat::request_streaming(&args, &request, cancel, move |chunk| {
+                    let _ = delta_tx.send(chunk.to_string());
+                })
             };
             let _ = tx.send(result);
         });
@@ -2272,7 +1210,7 @@ impl App {
         self.stop_organize();
         if self.pending_tools && self.pending.is_some() {
             if let Some(cancel) = &self.cancel {
-                cancel.store(true, Ordering::SeqCst);
+                crate::http::cancel(cancel);
             }
             self.pending_stopping = true;
             self.models_rx = None;
@@ -2281,8 +1219,10 @@ impl App {
             return;
         }
         self.pending_started = None;
+        self.streaming_reply.clear();
+        self.streaming_rx = None;
         if let Some(cancel) = self.cancel.take() {
-            cancel.store(true, Ordering::SeqCst);
+            crate::http::cancel(&cancel);
         }
         if self.pending.take().is_some() {
             self.transcript_cache = None;
@@ -2306,6 +1246,25 @@ impl App {
         changed |= self.receive_folder();
         changed |= self.receive_agents();
         changed |= self.receive_organize();
+        if let Some(rx) = &self.streaming_rx {
+            let mut closed = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(chunk) => {
+                        self.streaming_reply.push_str(&chunk);
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if closed {
+                self.streaming_rx = None;
+            }
+        }
         if let Some(result) = self.pending.as_ref().and_then(|r| match r.try_recv() {
             Ok(v) => Some(v),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2318,6 +1277,8 @@ impl App {
             // again to preserve every completed effect on interruption.
             self.receive_tools();
             self.pending = None;
+            self.streaming_reply.clear();
+            self.streaming_rx = None;
             self.transcript_cache = None;
             let duration = self.pending_started.take().map(|t| t.elapsed());
             self.cancel = None;
@@ -3203,54 +2164,67 @@ impl App {
                 frame.text(x, content_y + row, hint, colors.muted, content_w);
             }
         } else {
-            let chat = &self.chats[self.active];
+            let dark = self.dark();
+            let theme = self.theme;
+            let compact = self.compact;
             let name = self
                 .profile
                 .as_ref()
                 .map_or("You", |p| p.name.as_str())
                 .to_string();
-            let key = transcript_view::CacheKey {
-                chat: chat.id.clone(),
-                updated: chat.updated,
-                count: chat.messages.len(),
+            let key = transcript_view::LayoutKey {
+                chat: self.chats[self.active].id.clone(),
                 width: content_w,
-                theme: self.theme,
-                compact: self.compact,
+                theme,
+                dark,
+                compact,
                 name,
             };
-            if self.transcript_cache.as_ref().is_none_or(|c| c.key != key) {
-                let (lines, code_rows) = transcript_view::render(
-                    chat,
-                    content_w,
-                    &colors,
-                    // Syntax colors follow the actual background.
-                    if self.dark() { Theme::Dark } else { self.theme },
-                    self.compact,
-                    &key.name,
-                );
-                self.transcript_cache = Some(transcript_view::Cache {
-                    key,
-                    lines,
-                    code_rows,
+            {
+                let chat = &self.chats[self.active];
+                let cache = self.transcript_cache.get_or_insert_with(|| {
+                    transcript_view::Cache::new(transcript_view::LayoutKey {
+                        chat: String::new(),
+                        width: 0,
+                        theme,
+                        dark,
+                        compact,
+                        name: String::new(),
+                    })
                 });
+                cache.sync(chat, key, &colors);
             }
-            let lines = &self.transcript_cache.as_ref().unwrap().lines;
-            let thinking = self.pending.as_ref().map(|_| {
-                vec![(
-                    format!(
-                        "● {}{} · {}",
-                        if self.sent.is_empty() && self.pending_tools {
-                            "Running"
-                        } else {
-                            "Working"
-                        },
-                        [".", "..", "..."][self.tick / 4 % 3],
-                        elapsed(self.pending_started.map_or(Duration::ZERO, |t| t.elapsed()))
-                    ),
-                    colors.accent,
-                )]
-            });
-            let line_count = lines.len() + usize::from(thinking.is_some());
+            let cache = self.transcript_cache.as_ref().unwrap();
+            let lines = &cache.lines;
+            let live_tail: transcript_view::Lines = if self.pending.is_some() {
+                let elapsed_label =
+                    elapsed(self.pending_started.map_or(Duration::ZERO, |t| t.elapsed()));
+                if !self.streaming_reply.is_empty() {
+                    transcript_view::render_live_reply(
+                        &self.streaming_reply,
+                        content_w,
+                        &colors,
+                        dark,
+                        &elapsed_label,
+                    )
+                } else {
+                    vec![vec![(
+                        format!(
+                            "● {}{} · {elapsed_label}",
+                            if self.sent.is_empty() && self.pending_tools {
+                                "Running"
+                            } else {
+                                "Working"
+                            },
+                            [".", "..", "..."][self.tick / 4 % 3],
+                        ),
+                        colors.accent,
+                    )]]
+                }
+            } else {
+                Vec::new()
+            };
+            let line_count = lines.len() + live_tail.len();
             let max = line_count.saturating_sub(content_h);
             self.scroll_max = max;
             if let Some(top) = self.scroll_anchor.take() {
@@ -3259,7 +2233,7 @@ impl App {
             self.scroll_back = self.scroll_back.min(max);
             for (i, spans) in lines
                 .iter()
-                .chain(thinking.iter())
+                .chain(live_tail.iter())
                 .skip(max - self.scroll_back)
                 .take(content_h)
                 .enumerate()
@@ -3304,10 +2278,7 @@ impl App {
                 {
                     selection_bounds[i] = None;
                 }
-                selection_code_rows[i] = self
-                    .transcript_cache
-                    .as_ref()
-                    .unwrap()
+                selection_code_rows[i] = cache
                     .code_rows
                     .get(max - self.scroll_back + i)
                     .cloned()
@@ -3733,16 +2704,6 @@ fn interact(app: &mut App) -> Result<(), String> {
     })
 }
 
-fn peer_host_status(link: &crate::peer::Link) -> String {
-    if link.room_number() > 0 {
-        format!(
-            "Hosting room {}. Nothing is stored on a server.",
-            link.room_number()
-        )
-    } else {
-        "Hosting. Nothing is stored on a server.".into()
-    }
-}
 fn with_worker_cleanup<T>(
     app: &mut App,
     run: impl FnOnce(&mut App) -> Result<T, String>,

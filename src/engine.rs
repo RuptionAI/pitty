@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
 use std::sync::OnceLock;
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
-static ENGINE: OnceLock<Result<(Engine, Module), String>> = OnceLock::new();
+use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+type CompiledEngine = (Engine, Module, Linker<StoreLimits>);
+static ENGINE: OnceLock<Result<CompiledEngine, String>> = OnceLock::new();
 fn execute(request: Value) -> Result<Value, String> {
-    let (engine, module) = ENGINE
+    let (engine, module, linker) = ENGINE
         .get_or_init(|| {
             let mut config = Config::default();
             config.consume_fuel(true);
@@ -13,7 +14,8 @@ fn execute(request: Value) -> Result<Value, String> {
                 include_bytes!("../assets/pitty_core.wasm").as_slice(),
             )
             .map_err(|e| e.to_string())?;
-            Ok((engine, module))
+            let linker = Linker::<StoreLimits>::new(&engine);
+            Ok((engine, module, linker))
         })
         .as_ref()
         .map_err(Clone::clone)?;
@@ -29,7 +31,7 @@ fn execute(request: Value) -> Result<Value, String> {
     );
     store.limiter(|limits| limits);
     store.set_fuel(500_000_000).map_err(|e| e.to_string())?;
-    let instance = Linker::new(engine)
+    let instance = linker
         .instantiate_and_start(&mut store, module)
         .map_err(|e| e.to_string())?;
     let memory = instance

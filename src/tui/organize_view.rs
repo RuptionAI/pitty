@@ -115,7 +115,7 @@ impl App {
     /// Forget a connection that is still on its way.
     pub(super) fn stop_organize(&mut self) {
         if let Some(opening) = self.organize_opening.take() {
-            opening.cancel.store(true, Ordering::SeqCst);
+            crate::http::cancel(&opening.cancel);
         }
     }
 
